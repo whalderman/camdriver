@@ -1,0 +1,15 @@
+[package]
+name = "camdriver-v4l2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "On-demand V4L2 loopback virtual webcam sink and daemon IPC protocol"
+
+[dependencies]
+camdriver-frame = { path = "../camdriver-frame" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

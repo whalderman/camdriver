@@ -395,6 +395,7 @@ const fn video_format_to_pixel_format(fmt: VideoFormat) -> Option<PixelFormat> {
     match fmt {
         VideoFormat::YUY2 => Some(PixelFormat::Yuy2),
         VideoFormat::NV12 => Some(PixelFormat::Nv12),
+        VideoFormat::I420 => Some(PixelFormat::I420),
         VideoFormat::BGRx => Some(PixelFormat::Bgrx),
         VideoFormat::RGB => Some(PixelFormat::Rgb),
         VideoFormat::RGBA => Some(PixelFormat::Rgba),
@@ -549,6 +550,10 @@ mod tests {
         assert_eq!(
             video_format_to_pixel_format(VideoFormat::NV12),
             Some(PixelFormat::Nv12)
+        );
+        assert_eq!(
+            video_format_to_pixel_format(VideoFormat::I420),
+            Some(PixelFormat::I420)
         );
         assert_eq!(
             video_format_to_pixel_format(VideoFormat::BGRx),

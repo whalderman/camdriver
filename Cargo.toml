@@ -5,6 +5,7 @@ members = [
     "crates/camdriver-usb",
     "crates/camdriver-frame",
     "crates/camdriver-pipewire",
+    "crates/camdriver-v4l2",
     "crates/camdriver-cli",
     "crates/camdriver-gui",
 ]

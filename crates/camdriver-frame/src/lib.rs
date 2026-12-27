@@ -4,6 +4,7 @@ use core::fmt;
 
 pub mod analysis;
 pub mod focus;
+pub mod scale;
 pub mod trim;
 pub use analysis::{
     LuminanceHistogram, PreviewOverlayConfig, apply_preview_overlays_in_place,
@@ -12,6 +13,7 @@ pub use analysis::{
 pub use focus::{
     ContinuousAfController, FocusRoi, FrameFocusMetrics, measure_rgba_focus, measure_yuy2_focus,
 };
+pub use scale::{aspect_center_crop_rect, crop_scale_rgba};
 pub use trim::{SlateKind, StreamTrim, StreamTrimLut, render_standby_slate_rgba};
 
 use zune_core::bytestream::ZCursor;
@@ -34,6 +36,8 @@ pub enum PixelFormat {
     Rgb = 3,
     /// 32-bit RGBA (`[R, G, B, 255]`) — GUI / `GStreamer` format.
     Rgba = 4,
+    /// Planar YUV 4:2:0 (`Y` plane, followed by `U` plane, followed by `V` plane).
+    I420 = 5,
 }
 
 impl PixelFormat {
@@ -46,6 +50,7 @@ impl PixelFormat {
             2 => Self::Bgrx,
             3 => Self::Rgb,
             4 => Self::Rgba,
+            5 => Self::I420,
             _ => Self::Yuy2,
         }
     }
@@ -65,6 +70,7 @@ impl PixelFormat {
             Self::Bgrx => "BGRx",
             Self::Rgb => "RGB",
             Self::Rgba => "RGBA",
+            Self::I420 => "I420",
         }
     }
 
@@ -74,7 +80,7 @@ impl PixelFormat {
         let w = width as usize;
         match self {
             Self::Yuy2 => w.div_ceil(2) * 4,
-            Self::Nv12 => w.div_ceil(2) * 2,
+            Self::Nv12 | Self::I420 => w.div_ceil(2) * 2,
             Self::Bgrx | Self::Rgba => w * 4,
             Self::Rgb => w * 3,
         }
@@ -82,21 +88,21 @@ impl PixelFormat {
 
     /// Returns the total buffer size in bytes required for a `width` x `height` frame.
     ///
-    /// For bi-planar 4:2:0 [`PixelFormat::Nv12`], the Y plane occupies
-    /// `stride * aligned_h` bytes and the interleaved UV plane occupies
-    /// `stride * (aligned_h / 2)` bytes, totaling `stride * height.div_ceil(2) * 3`.
+    /// For 4:2:0 formats ([`PixelFormat::Nv12`] and [`PixelFormat::I420`]), the Y plane
+    /// occupies `stride * aligned_h` bytes and chroma occupies `stride * (aligned_h / 2)`
+    /// bytes, totaling `stride * height.div_ceil(2) * 3`.
     #[must_use]
     pub const fn frame_bytes(self, width: u32, height: u32) -> usize {
         let h = height as usize;
         match self {
-            Self::Nv12 => self.stride(width) * h.div_ceil(2) * 3,
+            Self::Nv12 | Self::I420 => self.stride(width) * h.div_ceil(2) * 3,
             Self::Yuy2 | Self::Bgrx | Self::Rgb | Self::Rgba => self.stride(width) * h,
         }
     }
 
     const fn zune_colorspace(self) -> ColorSpace {
         match self {
-            Self::Yuy2 | Self::Nv12 | Self::Rgb => ColorSpace::RGB,
+            Self::Yuy2 | Self::Nv12 | Self::I420 | Self::Rgb => ColorSpace::RGB,
             Self::Bgrx => ColorSpace::BGRA,
             Self::Rgba => ColorSpace::RGBA,
         }
@@ -106,7 +112,7 @@ impl PixelFormat {
         match self {
             Self::Bgrx | Self::Rgba => 4,
             Self::Rgb => 3,
-            Self::Yuy2 | Self::Nv12 => 2,
+            Self::Yuy2 | Self::Nv12 | Self::I420 => 2,
         }
     }
 }
@@ -242,7 +248,10 @@ impl FrameDecoder {
             .output_buffer_size()
             .ok_or(DecodeError::MissingInfo)?;
 
-        if matches!(format, PixelFormat::Yuy2 | PixelFormat::Nv12) {
+        if matches!(
+            format,
+            PixelFormat::Yuy2 | PixelFormat::Nv12 | PixelFormat::I420
+        ) {
             self.scratch_rgb.resize(required, 0);
             decoder.decode_into(&mut self.scratch_rgb)?;
 
@@ -253,10 +262,11 @@ impl FrameDecoder {
                 (self.scratch_scaled.as_slice(), target)
             };
 
-            if format == PixelFormat::Yuy2 {
-                packed_to_yuy2(rgb_src, 3, rgb_dims, out);
-            } else {
-                packed_to_nv12(rgb_src, 3, rgb_dims, out);
+            match format {
+                PixelFormat::Yuy2 => packed_to_yuy2(rgb_src, 3, rgb_dims, out),
+                PixelFormat::Nv12 => packed_to_yuv420(rgb_src, 3, rgb_dims, out, Yuv420Layout::Nv12),
+                PixelFormat::I420 => packed_to_yuv420(rgb_src, 3, rgb_dims, out, Yuv420Layout::I420),
+                PixelFormat::Bgrx | PixelFormat::Rgb | PixelFormat::Rgba => {}
             }
             return Ok(src);
         }
@@ -328,7 +338,8 @@ pub fn rgba_to_format(rgba: &[u8], dims: FrameDimensions, format: PixelFormat, o
             }
         }
         PixelFormat::Yuy2 => packed_to_yuy2(rgba, 4, dims, out),
-        PixelFormat::Nv12 => packed_to_nv12(rgba, 4, dims, out),
+        PixelFormat::Nv12 => packed_to_yuv420(rgba, 4, dims, out, Yuv420Layout::Nv12),
+        PixelFormat::I420 => packed_to_yuv420(rgba, 4, dims, out, Yuv420Layout::I420),
     }
 }
 
@@ -339,7 +350,13 @@ pub fn rgb_to_yuy2(rgb: &[u8], width: u32, height: u32, out: &mut [u8]) {
 
 /// Converts packed 24-bit RGB into studio-swing BT.601 bi-planar YUV 4:2:0 (`NV12`).
 pub fn rgb_to_nv12(rgb: &[u8], width: u32, height: u32, out: &mut [u8]) {
-    packed_to_nv12(rgb, 3, FrameDimensions { width, height }, out);
+    packed_to_yuv420(
+        rgb,
+        3,
+        FrameDimensions { width, height },
+        out,
+        Yuv420Layout::Nv12,
+    );
 }
 
 /// Fills a video frame buffer with neutral black for the given pixel format and dimensions.
@@ -350,13 +367,13 @@ pub fn fill_black(format: PixelFormat, dims: FrameDimensions, out: &mut [u8]) {
                 *chunk = [16, 128, 16, 128];
             }
         }
-        PixelFormat::Nv12 => {
+        PixelFormat::Nv12 | PixelFormat::I420 => {
             let stride = format.stride(dims.width);
             let aligned_h = (dims.height as usize).div_ceil(2) * 2;
             let y_len = stride.saturating_mul(aligned_h).min(out.len());
-            if let Some((y_plane, uv_plane)) = out.split_at_mut_checked(y_len) {
+            if let Some((y_plane, chroma_planes)) = out.split_at_mut_checked(y_len) {
                 y_plane.fill(16);
-                uv_plane.fill(128);
+                chroma_planes.fill(128);
             }
         }
         PixelFormat::Bgrx | PixelFormat::Rgba => {
@@ -414,7 +431,19 @@ fn packed_to_yuy2(src: &[u8], bpp: usize, dims: FrameDimensions, out: &mut [u8])
     }
 }
 
-fn packed_to_nv12(src: &[u8], bpp: usize, dims: FrameDimensions, out: &mut [u8]) {
+#[derive(Clone, Copy)]
+enum Yuv420Layout {
+    Nv12,
+    I420,
+}
+
+fn packed_to_yuv420(
+    src: &[u8],
+    bpp: usize,
+    dims: FrameDimensions,
+    out: &mut [u8],
+    layout: Yuv420Layout,
+) {
     let width = dims.width as usize;
     let height = dims.height as usize;
     if width == 0 || height == 0 {
@@ -430,7 +459,7 @@ fn packed_to_nv12(src: &[u8], bpp: usize, dims: FrameDimensions, out: &mut [u8])
     let Some(dst) = out.get_mut(..total_len) else {
         return;
     };
-    let Some((y_plane, uv_plane)) = dst.split_at_mut_checked(y_len) else {
+    let Some((y_plane, chroma_planes)) = dst.split_at_mut_checked(y_len) else {
         return;
     };
 
@@ -452,9 +481,12 @@ fn packed_to_nv12(src: &[u8], bpp: usize, dims: FrameDimensions, out: &mut [u8])
         }
     }
 
-    // Populate interleaved UV plane from averaged 2x2 RGB blocks.
-    let uv_rows = aligned_h / 2;
-    for chroma_row in 0..uv_rows {
+    // Populate chroma plane(s) from averaged 2x2 RGB blocks.
+    let chroma_w = stride / 2;
+    let chroma_rows = aligned_h / 2;
+    let u_len = chroma_w.saturating_mul(chroma_rows);
+
+    for chroma_row in 0..chroma_rows {
         let sy0 = (chroma_row * 2).min(height - 1);
         let sy1 = (chroma_row * 2 + 1).min(height - 1);
         let Some(src_row0) = src.get(sy0 * src_stride..(sy0 + 1) * src_stride) else {
@@ -463,34 +495,76 @@ fn packed_to_nv12(src: &[u8], bpp: usize, dims: FrameDimensions, out: &mut [u8])
         let Some(src_row1) = src.get(sy1 * src_stride..(sy1 + 1) * src_stride) else {
             return;
         };
-        let Some(uv_row) = uv_plane.get_mut(chroma_row * stride..(chroma_row + 1) * stride) else {
-            return;
-        };
-        for (pair, uv_dst) in uv_row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let sx0 = (pair * 2).min(width - 1);
-            let sx1 = (pair * 2 + 1).min(width - 1);
-            let (Some(p00), Some(p10), Some(p01), Some(p11)) = (
-                src_row0.get(sx0 * bpp..sx0 * bpp + 3),
-                src_row0.get(sx1 * bpp..sx1 * bpp + 3),
-                src_row1.get(sx0 * bpp..sx0 * bpp + 3),
-                src_row1.get(sx1 * bpp..sx1 * bpp + 3),
-            ) else {
-                break;
-            };
-            let (r00, g00, b00) = rgb_tuple(p00);
-            let (r10, g10, b10) = rgb_tuple(p10);
-            let (r01, g01, b01) = rgb_tuple(p01);
-            let (r11, g11, b11) = rgb_tuple(p11);
 
-            let r_avg = (r00 + r10 + r01 + r11 + 2) >> 2;
-            let g_avg = (g00 + g10 + g01 + g11 + 2) >> 2;
-            let b_avg = (b00 + b10 + b01 + b11 + 2) >> 2;
-            *uv_dst = [
-                chroma_u_bt601(r_avg, g_avg, b_avg),
-                chroma_v_bt601(r_avg, g_avg, b_avg),
-            ];
+        match layout {
+            Yuv420Layout::Nv12 => {
+                let Some(uv_row) =
+                    chroma_planes.get_mut(chroma_row * stride..(chroma_row + 1) * stride)
+                else {
+                    return;
+                };
+                for (pair, uv_dst) in uv_row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let Some((u, v)) = avg_chroma_2x2(src_row0, src_row1, pair, width, bpp) else {
+                        break;
+                    };
+                    *uv_dst = [u, v];
+                }
+            }
+            Yuv420Layout::I420 => {
+                let Some((u_plane, v_plane)) = chroma_planes.split_at_mut_checked(u_len) else {
+                    return;
+                };
+                let Some(u_row) =
+                    u_plane.get_mut(chroma_row * chroma_w..(chroma_row + 1) * chroma_w)
+                else {
+                    return;
+                };
+                let Some(v_row) =
+                    v_plane.get_mut(chroma_row * chroma_w..(chroma_row + 1) * chroma_w)
+                else {
+                    return;
+                };
+                for (pair, (u_dst, v_dst)) in u_row.iter_mut().zip(v_row.iter_mut()).enumerate() {
+                    let Some((u, v)) = avg_chroma_2x2(src_row0, src_row1, pair, width, bpp) else {
+                        break;
+                    };
+                    *u_dst = u;
+                    *v_dst = v;
+                }
+            }
         }
     }
+}
+
+fn avg_chroma_2x2(
+    src_row0: &[u8],
+    src_row1: &[u8],
+    pair: usize,
+    width: usize,
+    bpp: usize,
+) -> Option<(u8, u8)> {
+    let sx0 = (pair * 2).min(width - 1);
+    let sx1 = (pair * 2 + 1).min(width - 1);
+    let (Some(p00), Some(p10), Some(p01), Some(p11)) = (
+        src_row0.get(sx0 * bpp..sx0 * bpp + 3),
+        src_row0.get(sx1 * bpp..sx1 * bpp + 3),
+        src_row1.get(sx0 * bpp..sx0 * bpp + 3),
+        src_row1.get(sx1 * bpp..sx1 * bpp + 3),
+    ) else {
+        return None;
+    };
+    let (r00, g00, b00) = rgb_tuple(p00);
+    let (r10, g10, b10) = rgb_tuple(p10);
+    let (r01, g01, b01) = rgb_tuple(p01);
+    let (r11, g11, b11) = rgb_tuple(p11);
+
+    let r_avg = (r00 + r10 + r01 + r11 + 2) >> 2;
+    let g_avg = (g00 + g10 + g01 + g11 + 2) >> 2;
+    let b_avg = (b00 + b10 + b01 + b11 + 2) >> 2;
+    Some((
+        chroma_u_bt601(r_avg, g_avg, b_avg),
+        chroma_v_bt601(r_avg, g_avg, b_avg),
+    ))
 }
 
 fn rgb_tuple(px: &[u8]) -> (i32, i32, i32) {
@@ -579,17 +653,20 @@ mod tests {
     };
 
     #[test]
-    fn pixel_format_metadata_and_nv12_sizing() {
+    fn pixel_format_metadata_and_420_sizing() {
         for fmt in [
             PixelFormat::Yuy2,
             PixelFormat::Nv12,
             PixelFormat::Bgrx,
             PixelFormat::Rgb,
             PixelFormat::Rgba,
+            PixelFormat::I420,
         ] {
             assert_eq!(PixelFormat::from_code(fmt.as_code()), fmt);
             assert_ne!(fmt.name(), "");
         }
+        assert_eq!(PixelFormat::I420.as_code(), 5);
+        assert_eq!(PixelFormat::I420.name(), "I420");
 
         // Even dimensions
         assert_eq!(PixelFormat::Nv12.stride(1920), 1920);
@@ -597,10 +674,14 @@ mod tests {
             PixelFormat::Nv12.frame_bytes(1920, 1080),
             1920 * 1080 * 3 / 2
         );
+        assert_eq!(PixelFormat::I420.stride(1280), 1280);
+        assert_eq!(PixelFormat::I420.frame_bytes(1280, 720), 1_382_400);
 
         // Odd dimensions round up to even chroma blocks
         assert_eq!(PixelFormat::Nv12.stride(5), 6);
         assert_eq!(PixelFormat::Nv12.frame_bytes(5, 3), 6 * 2 * 3);
+        assert_eq!(PixelFormat::I420.stride(5), 6);
+        assert_eq!(PixelFormat::I420.frame_bytes(5, 3), 6 * 2 * 3);
     }
 
     #[test]
@@ -680,6 +761,24 @@ mod tests {
             nu < 115 && nv > 180,
             "unexpected NV12: (Y={ny}, U={nu}, V={nv})"
         );
+
+        // I420 (4x2 -> 8 bytes Y plane + 2 bytes U plane + 2 bytes V plane = 12 bytes)
+        decoder
+            .decode_into(RED_4X2_JPEG, DIMS_4X2, PixelFormat::I420, &mut out)
+            .unwrap();
+        assert_eq!(out.len(), PixelFormat::I420.frame_bytes(4, 2));
+        assert_eq!(out.len(), 12);
+        assert!(out[..8].iter().all(|&y| y == ny));
+        assert!(
+            out[8..10].iter().all(|&u| u == nu && u < 115),
+            "unexpected I420 U plane: {:?}",
+            &out[8..10]
+        );
+        assert!(
+            out[10..12].iter().all(|&v| v == nv && v > 180),
+            "unexpected I420 V plane: {:?}",
+            &out[10..12]
+        );
     }
 
     #[test]
@@ -696,6 +795,7 @@ mod tests {
             PixelFormat::Bgrx,
             PixelFormat::Rgb,
             PixelFormat::Rgba,
+            PixelFormat::I420,
         ] {
             rgba_to_format(&rgba, DIMS_4X2, fmt, &mut via_rgba);
             decoder
@@ -706,7 +806,49 @@ mod tests {
     }
 
     #[test]
-    fn nv12_handles_odd_dimensions() {
+    fn yuv420_i420_planes_neutral_and_distinct_colors() {
+        let dims = FrameDimensions {
+            width: 4,
+            height: 2,
+        };
+        // Neutral gray produces neutral chroma (128, 128) in separate U and V planes.
+        let gray = [128u8, 128, 128, 255].repeat(4 * 2);
+        let mut i420 = Vec::new();
+        rgba_to_format(&gray, dims, PixelFormat::I420, &mut i420);
+        assert_eq!(i420.len(), 12);
+        assert!(i420[8..10].iter().all(|&u| u == 128));
+        assert!(i420[10..12].iter().all(|&v| v == 128));
+
+        // Left 2x2 block pure red, right 2x2 block pure blue.
+        let mut rgba = Vec::with_capacity(4 * 2 * 4);
+        for _row in 0..2 {
+            for col in 0..4 {
+                if col < 2 {
+                    rgba.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    rgba.extend_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let mut nv12 = Vec::new();
+        rgba_to_format(&rgba, dims, PixelFormat::I420, &mut i420);
+        rgba_to_format(&rgba, dims, PixelFormat::Nv12, &mut nv12);
+
+        // Y plane matches NV12 exactly (red luma != blue luma)
+        assert_eq!(&i420[..8], &nv12[..8]);
+        assert!(i420[0] > i420[2]);
+        // U plane: red has low U (< 100), blue has high U (> 200)
+        assert_eq!(i420[8], nv12[8]);
+        assert_eq!(i420[9], nv12[10]);
+        assert!(i420[8] < 100 && i420[9] > 200);
+        // V plane: red has high V (> 200), blue has low V (< 120)
+        assert_eq!(i420[10], nv12[9]);
+        assert_eq!(i420[11], nv12[11]);
+        assert!(i420[10] > 200 && i420[11] < 120);
+    }
+
+    #[test]
+    fn nv12_and_i420_handle_odd_dimensions() {
         let dims = FrameDimensions {
             width: 3,
             height: 3,
@@ -720,6 +862,14 @@ mod tests {
         assert_eq!(nv12[0], nv12[3]);
         assert_eq!(nv12[0], nv12[12]);
         assert!(nv12[16] < 115 && nv12[17] > 180);
+
+        let mut i420 = Vec::new();
+        rgba_to_format(&rgba, dims, PixelFormat::I420, &mut i420);
+        assert_eq!(i420.len(), PixelFormat::I420.frame_bytes(3, 3));
+        assert_eq!(i420.len(), 24);
+        assert_eq!(&i420[..16], &nv12[..16]);
+        assert!(i420[16..20].iter().all(|&u| u == nv12[16] && u < 115));
+        assert!(i420[20..24].iter().all(|&v| v == nv12[17] && v > 180));
     }
 
     #[test]
@@ -734,6 +884,12 @@ mod tests {
         fill_black(PixelFormat::Nv12, dims, &mut nv12);
         assert!(nv12[..8].iter().all(|&b| b == 16));
         assert!(nv12[8..].iter().all(|&b| b == 128));
+
+        let mut i420 = vec![99u8; PixelFormat::I420.frame_bytes(dims.width, dims.height)];
+        fill_black(PixelFormat::I420, dims, &mut i420);
+        assert!(i420[..8].iter().all(|&b| b == 16));
+        assert!(i420[8..10].iter().all(|&b| b == 128));
+        assert!(i420[10..12].iter().all(|&b| b == 128));
 
         let mut rgba = vec![99u8; PixelFormat::Rgba.frame_bytes(dims.width, dims.height)];
         fill_black(PixelFormat::Rgba, dims, &mut rgba);
@@ -767,6 +923,12 @@ mod tests {
             .unwrap();
         assert_eq!(src_nv12, DIMS_4X2);
         assert_eq!(out.len(), PixelFormat::Nv12.frame_bytes(8, 4));
+
+        let src_i420 = decoder
+            .decode_into(RED_4X2_JPEG, target, PixelFormat::I420, &mut out)
+            .unwrap();
+        assert_eq!(src_i420, DIMS_4X2);
+        assert_eq!(out.len(), PixelFormat::I420.frame_bytes(8, 4));
     }
 
     #[test]
