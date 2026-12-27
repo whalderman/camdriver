@@ -1,0 +1,13 @@
+[package]
+name = "camdriver-usb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform USB Still Image Class (PTP) transport built on nusb"
+
+[dependencies]
+nusb = "0.2.10"
+ptp-core = { path = "../ptp-core" }
+
+[lints]
+workspace = true

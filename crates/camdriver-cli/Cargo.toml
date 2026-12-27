@@ -1,0 +1,17 @@
+[package]
+name = "camdriver-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for inspecting and streaming PTP cameras"
+
+[[bin]]
+name = "camdriver"
+path = "src/main.rs"
+
+[dependencies]
+camdriver-usb = { path = "../camdriver-usb" }
+ptp-core = { path = "../ptp-core" }
+
+[lints]
+workspace = true

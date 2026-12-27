@@ -1,0 +1,9 @@
+[package]
+name = "ptp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure, sans-I/O Picture Transfer Protocol (ISO 15740) codec and types"
+
+[lints]
+workspace = true
