@@ -22,6 +22,8 @@ pub enum PtpError {
     TooManyParameters(usize),
     /// The camera returned a non-OK response code.
     DeviceResponse(ResponseCode),
+    /// A Nikon Live View payload did not contain a valid JPEG frame.
+    InvalidLiveViewFrame,
 }
 
 impl fmt::Display for PtpError {
@@ -49,6 +51,9 @@ impl fmt::Display for PtpError {
                 write!(f, "too many PTP command parameters: {count} (max 5)")
             }
             Self::DeviceResponse(code) => write!(f, "PTP device returned {code}"),
+            Self::InvalidLiveViewFrame => {
+                f.write_str("Nikon Live View payload did not contain a valid JPEG frame")
+            }
         }
     }
 }

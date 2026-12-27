@@ -11,12 +11,17 @@ use ptp_core::{
     ResponseCode, ResponseContainer, encode_command,
 };
 
+pub use self::nikon::NikonLiveView;
+
+mod nikon;
+
 const USB_CLASS_STILL_IMAGE: u8 = 0x06;
 const USB_SUBCLASS_STILL_IMAGE: u8 = 0x01;
 const USB_PROTOCOL_PTP: u8 = 0x01;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-const READ_CHUNK_TARGET: usize = 64 * 1024;
+const READ_CHUNK_TARGET: usize = 512 * 1024;
+const OUT_BUFFER_CAPACITY: usize = 64;
 
 /// Errors returned by USB discovery, claiming, or PTP transactions.
 #[derive(Debug)]
@@ -27,6 +32,7 @@ pub enum UsbError {
     Io(nusb::Error),
     Transfer(TransferError),
     Ptp(PtpError),
+    Timeout(&'static str),
 }
 
 impl fmt::Display for UsbError {
@@ -38,7 +44,14 @@ impl fmt::Display for UsbError {
             }
             Self::Io(err) => write!(f, "USB error: {err}"),
             Self::Transfer(err) => write!(f, "USB transfer error: {err}"),
+            Self::Ptp(PtpError::DeviceResponse(code)) if *code == ptp_core::nikon::INVALID_STATUS => {
+                write!(
+                    f,
+                    "PTP device returned {code} — check exposure mode dial (P/S/A/M), lens attachment, memory card, and shutter state"
+                )
+            }
             Self::Ptp(err) => write!(f, "PTP protocol error: {err}"),
+            Self::Timeout(msg) => write!(f, "operation timed out: {msg}"),
         }
     }
 }
@@ -113,6 +126,8 @@ pub struct UsbPtpSession {
     read_chunk_size: usize,
     next_transaction_id: u32,
     cmd_buf: Vec<u8>,
+    out_buf: Option<Buffer>,
+    in_buf: Option<Buffer>,
     session_open: bool,
     timeout: Duration,
 }
@@ -136,7 +151,9 @@ impl UsbPtpSession {
             .ok_or(UsbError::NoCameraFound)?;
 
         let device = dev_info.open().wait()?;
-        let config = device.active_configuration().map_err(|_| UsbError::MissingEndpoints)?;
+        let config = device
+            .active_configuration()
+            .map_err(|_| UsbError::MissingEndpoints)?;
 
         let mut ep_out_addr = None;
         let mut ep_in_addr = None;
@@ -171,6 +188,8 @@ impl UsbPtpSession {
 
         // Align bulk-IN buffer size to a multiple of max_packet_size.
         let read_chunk_size = READ_CHUNK_TARGET.div_ceil(in_max_packet) * in_max_packet;
+        let out_buf = ep_out.allocate(OUT_BUFFER_CAPACITY);
+        let in_buf = ep_in.allocate(read_chunk_size);
 
         let mut session = Self {
             _interface: interface,
@@ -179,6 +198,8 @@ impl UsbPtpSession {
             read_chunk_size,
             next_transaction_id: 0,
             cmd_buf: Vec::with_capacity(32),
+            out_buf: Some(out_buf),
+            in_buf: Some(in_buf),
             session_open: false,
             timeout: DEFAULT_TIMEOUT,
         };
@@ -203,8 +224,7 @@ impl UsbPtpSession {
         code: OperationCode,
         params: &[u32],
     ) -> Result<ResponseContainer, UsbError> {
-        let mut ignored = Vec::new();
-        self.execute(code, params, Some(&mut ignored), false)
+        self.execute(code, params, None, false)
     }
 
     /// Sends a PTP command that receives a Data container from the camera
@@ -236,35 +256,45 @@ impl UsbPtpSession {
         self.next_transaction_id = self.next_transaction_id.wrapping_add(1).max(1);
 
         encode_command(code, tx_id, params, &mut self.cmd_buf)?;
-        self.ep_out
-            .transfer_blocking(self.cmd_buf.clone().into(), self.timeout)
-            .into_result()?;
+        self.write_cmd_buf()?;
 
         let first = self.read_non_empty_bulk_in()?;
-        let header = ContainerHeader::parse(&first)?;
+        let header = match ContainerHeader::parse(&first) {
+            Ok(h) => h,
+            Err(err) => {
+                self.restore_in_buf(first);
+                return Err(err.into());
+            }
+        };
 
-        let resp_bytes = match header.kind {
+        let resp = match header.kind {
             ContainerType::Data => {
                 if header.transaction_id != tx_id {
+                    self.restore_in_buf(first);
                     return Err(PtpError::TransactionIdMismatch {
                         expected: tx_id,
                         actual: header.transaction_id,
                     }
                     .into());
                 }
+
                 let total_len = header.length as usize;
                 let payload_len = header.payload_len();
+                let mut received = first.len();
 
                 if let Some(out) = data_out {
                     out.clear();
                     out.reserve(payload_len);
-                    let initial_payload = first.get(HEADER_LEN..).unwrap_or(&[]);
-                    out.extend_from_slice(initial_payload);
+                    let initial_end = total_len.min(first.len());
+                    if let Some(initial_payload) = first.get(HEADER_LEN..initial_end) {
+                        out.extend_from_slice(initial_payload);
+                    }
+                    self.restore_in_buf(first);
 
-                    let mut received = first.len();
                     while received < total_len {
                         let chunk = self.read_bulk_in()?;
                         if chunk.is_empty() {
+                            self.restore_in_buf(chunk);
                             return Err(PtpError::UnexpectedEof.into());
                         }
                         let remaining = total_len.saturating_sub(received);
@@ -273,14 +303,34 @@ impl UsbPtpSession {
                             out.extend_from_slice(slice);
                         }
                         received += chunk.len();
+                        self.restore_in_buf(chunk);
                     }
                     out.truncate(payload_len);
+                } else {
+                    self.restore_in_buf(first);
+                    while received < total_len {
+                        let chunk = self.read_bulk_in()?;
+                        if chunk.is_empty() {
+                            self.restore_in_buf(chunk);
+                            return Err(PtpError::UnexpectedEof.into());
+                        }
+                        received += chunk.len();
+                        self.restore_in_buf(chunk);
+                    }
                 }
 
-                self.read_non_empty_bulk_in()?
+                let resp_buf = self.read_non_empty_bulk_in()?;
+                let parsed = ResponseContainer::parse(&resp_buf);
+                self.restore_in_buf(resp_buf);
+                parsed?
             }
-            ContainerType::Response => first,
+            ContainerType::Response => {
+                let parsed = ResponseContainer::parse(&first);
+                self.restore_in_buf(first);
+                parsed?
+            }
             other => {
+                self.restore_in_buf(first);
                 return Err(PtpError::UnexpectedContainerType {
                     expected: if expect_data {
                         ContainerType::Data as u16
@@ -293,7 +343,6 @@ impl UsbPtpSession {
             }
         };
 
-        let resp = ResponseContainer::parse(&resp_bytes)?;
         if resp.transaction_id != tx_id {
             return Err(PtpError::TransactionIdMismatch {
                 expected: tx_id,
@@ -307,12 +356,40 @@ impl UsbPtpSession {
         Ok(resp)
     }
 
+    fn write_cmd_buf(&mut self) -> Result<(), UsbError> {
+        let mut buf = self
+            .out_buf
+            .take()
+            .filter(|b| b.capacity() >= self.cmd_buf.len())
+            .unwrap_or_else(|| self.ep_out.allocate(self.cmd_buf.len().max(OUT_BUFFER_CAPACITY)));
+        buf.clear();
+        buf.extend_from_slice(&self.cmd_buf);
+
+        let completion = self.ep_out.transfer_blocking(buf, self.timeout);
+        let status = completion.status;
+        self.out_buf = Some(completion.buffer);
+        status?;
+        Ok(())
+    }
+
     fn read_bulk_in(&mut self) -> Result<Buffer, UsbError> {
-        let buf = self
-            .ep_in
-            .transfer_blocking(Buffer::new(self.read_chunk_size), self.timeout)
-            .into_result()?;
-        Ok(buf)
+        let mut buf = self
+            .in_buf
+            .take()
+            .unwrap_or_else(|| self.ep_in.allocate(self.read_chunk_size));
+        buf.clear();
+        buf.set_requested_len(self.read_chunk_size);
+
+        let completion = self.ep_in.transfer_blocking(buf, self.timeout);
+        if let Err(err) = completion.status {
+            self.in_buf = Some(completion.buffer);
+            return Err(err.into());
+        }
+        Ok(completion.buffer)
+    }
+
+    fn restore_in_buf(&mut self, buf: Buffer) {
+        self.in_buf = Some(buf);
     }
 
     fn read_non_empty_bulk_in(&mut self) -> Result<Buffer, UsbError> {
@@ -322,8 +399,10 @@ impl UsbPtpSession {
         if !first.is_empty() {
             return Ok(first);
         }
+        self.restore_in_buf(first);
         let second = self.read_bulk_in()?;
         if second.is_empty() {
+            self.restore_in_buf(second);
             return Err(PtpError::UnexpectedEof.into());
         }
         Ok(second)

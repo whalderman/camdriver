@@ -112,7 +112,7 @@ impl ResponseCode {
 
 impl fmt::Display for ResponseCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.name() {
+        match self.name().or_else(|| crate::nikon::response_name(*self)) {
             Some(name) => write!(f, "0x{:04X} ({name})", self.0),
             None => write!(f, "0x{:04X}", self.0),
         }
