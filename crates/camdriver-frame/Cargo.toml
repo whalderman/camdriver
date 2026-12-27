@@ -1,0 +1,13 @@
+[package]
+name = "camdriver-frame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SIMD-accelerated JPEG decoding and raw video pixel conversion"
+
+[dependencies]
+zune-core = "0.5"
+zune-jpeg = "0.5"
+
+[lints]
+workspace = true

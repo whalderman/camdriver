@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/ptp-core",
     "crates/camdriver-usb",
+    "crates/camdriver-frame",
+    "crates/camdriver-pipewire",
     "crates/camdriver-cli",
 ]
 

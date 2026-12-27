@@ -1,0 +1,15 @@
+[package]
+name = "camdriver-pipewire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform virtual webcam publisher backed by PipeWire on Linux"
+
+[dependencies]
+camdriver-frame = { path = "../camdriver-frame" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = { version = "0.10.1", features = ["v0_3_34"] }
+
+[lints]
+workspace = true
