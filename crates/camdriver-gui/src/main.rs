@@ -2,7 +2,12 @@
 
 mod app;
 mod demo;
+mod icons;
 mod png;
+mod preset;
+mod selector;
+mod sequence;
+mod stage;
 mod theme;
 mod worker;
 

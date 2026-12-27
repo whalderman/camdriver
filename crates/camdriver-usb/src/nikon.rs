@@ -50,6 +50,60 @@ fn is_ignorable_lv_size_error(err: &UsbError) -> bool {
     )
 }
 
+fn apply_preferred_lv_size(
+    session: &mut UsbPtpSession,
+    preferred_size: Option<LiveViewSize>,
+) -> Result<(), UsbError> {
+    if let Some(size) = preferred_size
+        && let Err(err) = session.set_prop_value(
+            nikon::LIVE_VIEW_IMAGE_SIZE,
+            &PropValue::UInt8(size as u8),
+        )
+        && !is_ignorable_lv_size_error(&err)
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn start_live_view_cmd(
+    session: &mut UsbPtpSession,
+    handle_invalid_status: bool,
+) -> Result<(), UsbError> {
+    match session.command(nikon::START_LIVE_VIEW, &[]) {
+        Ok(_) => {}
+        Err(UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::DEVICE_BUSY))) => {
+            session.wait_nikon_ready(Duration::from_secs(3))?;
+            session.command(nikon::START_LIVE_VIEW, &[])?;
+        }
+        Err(UsbError::Ptp(PtpError::DeviceResponse(nikon::INVALID_STATUS)))
+            if handle_invalid_status =>
+        {
+            // A previously interrupted client may have left Live View active.
+            let _ = session.command(nikon::END_LIVE_VIEW, &[]);
+            let _ = session.wait_nikon_ready(Duration::from_secs(2));
+            session.command(nikon::START_LIVE_VIEW, &[])?;
+        }
+        Err(err) => return Err(err),
+    }
+
+    // Wait while the DSLR raises its reflex mirror and begins readout.
+    session.wait_nikon_ready(Duration::from_secs(5))
+}
+
+fn af_area_desc_if_face_priority(
+    session: &mut UsbPtpSession,
+) -> Result<Option<DevicePropDesc>, UsbError> {
+    match session.get_prop_desc(nikon::LIVE_VIEW_AF_AREA) {
+        Ok(desc) if desc.current_value.as_u64() == Some(0) => Ok(Some(desc)),
+        Ok(_)
+        | Err(UsbError::Ptp(PtpError::DeviceResponse(
+            ResponseCode::DEVICE_PROP_NOT_SUPPORTED,
+        ))) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 fn record_card_event(event: EventRecord, handles: &mut Vec<u32>, complete: &mut bool) {
     match event.code {
         EventCode::OBJECT_ADDED => {
@@ -185,6 +239,42 @@ impl UsbPtpSession {
     pub fn set_af_area(&mut self, x: u32, y: u32) -> Result<(), UsbError> {
         self.command(nikon::CHANGE_AF_AREA, &[x, y])?;
         Ok(())
+    }
+
+    /// Moves the Live View AF area to `(x, y)` and optionally starts non-blocking AF.
+    ///
+    /// When `trigger_af` is `true` and `LIVE_VIEW_AF_AREA` (`0xD05D`) is currently
+    /// `Face-priority` (`0`), switches it to `Normal-area` (`2`) via
+    /// [`Self::set_prop_validated`] and returns the refreshed descriptor so callers
+    /// can synchronize their UI.
+    pub fn click_to_focus(
+        &mut self,
+        x: u32,
+        y: u32,
+        trigger_af: bool,
+    ) -> Result<Option<DevicePropDesc>, UsbError> {
+        let updated_af_area = if trigger_af
+            && let Some(desc) = af_area_desc_if_face_priority(self)?
+        {
+            self.set_prop_validated(&desc, &PropValue::UInt8(2))?;
+            Some(self.get_prop_desc(nikon::LIVE_VIEW_AF_AREA)?)
+        } else {
+            None
+        };
+        self.set_af_area(x, y)?;
+        if trigger_af {
+            self.start_autofocus()?;
+        }
+        Ok(updated_af_area)
+    }
+
+    /// Sets Nikon Live View magnification (`LIVE_VIEW_IMAGE_ZOOM_RATIO`, `0xD1A3`)
+    /// after coercing and validating `step` against the camera's descriptor, and
+    /// returns the refreshed descriptor.
+    pub fn set_live_view_zoom(&mut self, step: u8) -> Result<DevicePropDesc, UsbError> {
+        let desc = self.get_prop_desc(nikon::LIVE_VIEW_IMAGE_ZOOM_RATIO)?;
+        self.set_prop_validated(&desc, &PropValue::UInt8(step))?;
+        self.get_prop_desc(nikon::LIVE_VIEW_IMAGE_ZOOM_RATIO)
     }
 
     /// Starts movie recording to the memory card via `Nikon::StartMovieRecInCard` (`0x920A`).
@@ -341,33 +431,8 @@ impl NikonLiveView {
         // Ignore OperationNotSupported so callers get the real error from StartLiveView.
         session.wait_nikon_ready_if_supported(Duration::from_secs(2))?;
 
-        if let Some(size) = options.preferred_size
-            && let Err(err) = session.set_prop_value(
-                nikon::LIVE_VIEW_IMAGE_SIZE,
-                &PropValue::UInt8(size as u8),
-            )
-            && !is_ignorable_lv_size_error(&err)
-        {
-            return Err(err);
-        }
-
-        match session.command(nikon::START_LIVE_VIEW, &[]) {
-            Ok(_) => {}
-            Err(UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::DEVICE_BUSY))) => {
-                session.wait_nikon_ready(Duration::from_secs(3))?;
-                session.command(nikon::START_LIVE_VIEW, &[])?;
-            }
-            Err(UsbError::Ptp(PtpError::DeviceResponse(nikon::INVALID_STATUS))) => {
-                // A previously interrupted client may have left Live View active.
-                let _ = session.command(nikon::END_LIVE_VIEW, &[]);
-                let _ = session.wait_nikon_ready(Duration::from_secs(2));
-                session.command(nikon::START_LIVE_VIEW, &[])?;
-            }
-            Err(err) => return Err(err),
-        }
-
-        // Wait while the DSLR raises its reflex mirror and begins readout.
-        session.wait_nikon_ready(Duration::from_secs(5))?;
+        apply_preferred_lv_size(&mut session, options.preferred_size)?;
+        start_live_view_cmd(&mut session, true)?;
 
         Ok(Self {
             payload_buf: Vec::with_capacity(LIVE_VIEW_PAYLOAD_CAPACITY),
@@ -436,6 +501,73 @@ impl NikonLiveView {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Validates and coerces `requested` against `desc` before writing via
+    /// [`Self::set_live_view_prop`], returning the coerced value sent over USB.
+    pub fn set_live_view_prop_validated(
+        &mut self,
+        desc: &DevicePropDesc,
+        requested: &PropValue,
+    ) -> Result<PropValue, UsbError> {
+        let coerced = desc.coerce_and_validate_write(requested)?;
+        self.set_live_view_prop(desc.code, &coerced)?;
+        Ok(coerced)
+    }
+
+    /// Moves the Live View AF area to `(x, y)` and optionally starts non-blocking AF.
+    ///
+    /// When `trigger_af` is `true` and `LIVE_VIEW_AF_AREA` (`0xD05D`) is currently
+    /// `Face-priority` (`0`), switches it to `Normal-area` (`2`) via
+    /// [`Self::set_live_view_prop_validated`] and returns the refreshed descriptor
+    /// so callers can synchronize their UI.
+    pub fn click_to_focus(
+        &mut self,
+        x: u32,
+        y: u32,
+        trigger_af: bool,
+    ) -> Result<Option<DevicePropDesc>, UsbError> {
+        let updated_af_area = if trigger_af
+            && let Some(desc) = af_area_desc_if_face_priority(&mut self.session)?
+        {
+            self.set_live_view_prop_validated(&desc, &PropValue::UInt8(2))?;
+            Some(self.session.get_prop_desc(nikon::LIVE_VIEW_AF_AREA)?)
+        } else {
+            None
+        };
+        self.session.set_af_area(x, y)?;
+        if trigger_af {
+            self.session.start_autofocus()?;
+        }
+        Ok(updated_af_area)
+    }
+
+    /// Sets Nikon Live View magnification (`LIVE_VIEW_IMAGE_ZOOM_RATIO`, `0xD1A3`)
+    /// after coercing and validating `step` against the camera's descriptor, and
+    /// returns the refreshed descriptor.
+    pub fn set_live_view_zoom(&mut self, step: u8) -> Result<DevicePropDesc, UsbError> {
+        let desc = self
+            .session
+            .get_prop_desc(nikon::LIVE_VIEW_IMAGE_ZOOM_RATIO)?;
+        self.set_live_view_prop_validated(&desc, &PropValue::UInt8(step))?;
+        self.session
+            .get_prop_desc(nikon::LIVE_VIEW_IMAGE_ZOOM_RATIO)
+    }
+
+    /// Restarts Live View after a standby timeout (`Nikon::NotLiveView` `0xA00B`).
+    ///
+    /// Re-applies `preferred_size` (`0xD1AC`) if specified (ignoring unsupported
+    /// or read-only responses like [`Self::start_with_options`]), sends
+    /// `StartLiveView` (`0x9201`) with a single `DeviceBusy` retry, waits for
+    /// `DeviceReady`, and restores `self.active = true`.
+    pub fn restart_after_standby(
+        &mut self,
+        preferred_size: Option<LiveViewSize>,
+    ) -> Result<(), UsbError> {
+        apply_preferred_lv_size(&mut self.session, preferred_size)?;
+        start_live_view_cmd(&mut self.session, false)?;
+        self.active = true;
+        Ok(())
     }
 
     /// Stops Nikon Live View (`0x9202`) and waits for the camera to become ready.

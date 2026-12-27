@@ -246,6 +246,18 @@ impl UsbPtpSession {
         res
     }
 
+    /// Validates and coerces `requested` against `desc` before writing via
+    /// `SetDevicePropValue` (`0x1016`), returning the coerced value sent over USB.
+    pub fn set_prop_validated(
+        &mut self,
+        desc: &DevicePropDesc,
+        requested: &PropValue,
+    ) -> Result<PropValue, UsbError> {
+        let coerced = desc.coerce_and_validate_write(requested)?;
+        self.set_prop_value(desc.code, &coerced)?;
+        Ok(coerced)
+    }
+
     /// Resets a device property to its factory default via `ResetDevicePropValue` (`0x1017`).
     pub fn reset_prop_value(&mut self, code: DevicePropCode) -> Result<(), UsbError> {
         self.command(OperationCode::RESET_DEVICE_PROP_VALUE, &[u32::from(code.0)])?;
@@ -1319,5 +1331,295 @@ mod tests {
             ..d850
         };
         assert_eq!(select_af_f_value(&entry), PropValue::UInt8(1));
+    }
+
+    fn encode_u8_enum_desc(code: DevicePropCode, current: u8, values: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&code.0.to_le_bytes());
+        out.extend_from_slice(&DataTypeCode::UINT8.0.to_le_bytes());
+        out.push(PropAccess::ReadWrite as u8);
+        out.push(values.first().copied().unwrap_or(0));
+        out.push(current);
+        out.push(0x02);
+        out.extend_from_slice(&u16::try_from(values.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(values);
+        out
+    }
+
+    fn encode_u8_range_desc(
+        code: DevicePropCode,
+        current: u8,
+        min: u8,
+        max: u8,
+        step: u8,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&code.0.to_le_bytes());
+        out.extend_from_slice(&DataTypeCode::UINT8.0.to_le_bytes());
+        out.push(PropAccess::ReadWrite as u8);
+        out.push(min);
+        out.push(current);
+        out.push(0x01);
+        out.push(min);
+        out.push(max);
+        out.push(step);
+        out
+    }
+
+    #[test]
+    fn set_prop_validated_coerces_snaps_and_rejects_invalid_writes() {
+        let (mut session, fake) = open_fake();
+
+        let range_desc = DevicePropDesc {
+            code: DevicePropCode::EXPOSURE_INDEX,
+            data_type: DataTypeCode::UINT16,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt16(100),
+            current_value: PropValue::UInt16(100),
+            form: PropForm::Range {
+                min: PropValue::UInt16(100),
+                max: PropValue::UInt16(500),
+                step: PropValue::UInt16(50),
+            },
+        };
+
+        // Read-only rejected before any USB command.
+        let ro_desc = DevicePropDesc {
+            access: PropAccess::ReadOnly,
+            ..range_desc.clone()
+        };
+        assert!(session.set_prop_validated(&ro_desc, &PropValue::UInt16(200)).is_err());
+
+        // Hardware MF-Fixed (LIVE_VIEW_AF_FOCUS = 3) rejected before any USB command.
+        let mf_desc = DevicePropDesc {
+            code: nikon_codes::LIVE_VIEW_AF_FOCUS,
+            data_type: DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(0),
+            current_value: PropValue::UInt8(0),
+            form: PropForm::Enum(Box::new([
+                PropValue::UInt8(0),
+                PropValue::UInt8(2),
+                PropValue::UInt8(3),
+            ])),
+        };
+        assert!(session.set_prop_validated(&mf_desc, &PropValue::UInt8(3)).is_err());
+        assert_eq!(fake.sent().len(), 1); // only OpenSession sent
+
+        // Width coercion (UInt8 -> UInt16) and range snap (230 -> 250).
+        fake.push_response(ResponseCode::OK, 1, &[]);
+        let written = session
+            .set_prop_validated(&range_desc, &PropValue::UInt8(230))
+            .unwrap();
+        assert_eq!(written, PropValue::UInt16(250));
+
+        // CloseSession on drop.
+        fake.push_response(ResponseCode::OK, 2, &[]);
+        drop(session);
+
+        let sent = fake.sent();
+        assert_eq!(sent[1].kind, ContainerType::Command);
+        assert_eq!(sent[1].code, OperationCode::SET_DEVICE_PROP_VALUE.0);
+        assert_eq!(sent[1].params, vec![u32::from(DevicePropCode::EXPOSURE_INDEX.0)]);
+        assert_eq!(sent[2].kind, ContainerType::Data);
+        assert_eq!(sent[2].payload, 250u16.to_le_bytes().to_vec());
+    }
+
+    #[test]
+    fn click_to_focus_handles_face_priority_normal_unsupported_and_no_af() {
+        // 1. Face-priority (0) + trigger_af = true -> switches 0xD05D to 2, refreshes, sets AF area, drives AF.
+        let (mut session, fake) = open_fake();
+        let face_desc = encode_u8_enum_desc(nikon_codes::LIVE_VIEW_AF_AREA, 0, &[0, 1, 2, 3]);
+        let normal_desc = encode_u8_enum_desc(nikon_codes::LIVE_VIEW_AF_AREA, 2, &[0, 1, 2, 3]);
+
+        fake.push_data(OperationCode::GET_DEVICE_PROP_DESC, 1, &face_desc);
+        fake.push_response(ResponseCode::OK, 1, &[]);
+        fake.push_response(ResponseCode::OK, 2, &[]); // SetDevicePropValue(0xD05D, 2)
+        fake.push_data(OperationCode::GET_DEVICE_PROP_DESC, 3, &normal_desc);
+        fake.push_response(ResponseCode::OK, 3, &[]);
+        fake.push_response(ResponseCode::OK, 4, &[]); // ChangeAfArea
+        fake.push_response(ResponseCode::OK, 5, &[]); // AfDrive
+
+        let updated = session.click_to_focus(1200, 800, true).unwrap();
+        assert_eq!(
+            updated.as_ref().map(|d| &d.current_value),
+            Some(&PropValue::UInt8(2))
+        );
+
+        // 2. Already Normal-area (2) + trigger_af = true -> skips 0xD05D write.
+        fake.push_data(OperationCode::GET_DEVICE_PROP_DESC, 6, &normal_desc);
+        fake.push_response(ResponseCode::OK, 6, &[]);
+        fake.push_response(ResponseCode::OK, 7, &[]); // ChangeAfArea
+        fake.push_response(ResponseCode::OK, 8, &[]); // AfDrive
+        assert_eq!(session.click_to_focus(1500, 900, true).unwrap(), None);
+
+        // 3. 0xD05D unsupported + trigger_af = true -> still sends 0x9205 + 0x90C1.
+        fake.push_response(ResponseCode::DEVICE_PROP_NOT_SUPPORTED, 9, &[]);
+        fake.push_response(ResponseCode::OK, 10, &[]); // ChangeAfArea
+        fake.push_response(ResponseCode::OK, 11, &[]); // AfDrive
+        assert_eq!(session.click_to_focus(1600, 1000, true).unwrap(), None);
+
+        // 4. trigger_af = false -> sends only 0x9205.
+        fake.push_response(ResponseCode::OK, 12, &[]); // ChangeAfArea
+        assert_eq!(session.click_to_focus(1700, 1100, false).unwrap(), None);
+
+        fake.push_response(ResponseCode::OK, 13, &[]);
+        drop(session);
+
+        let sent = fake.sent();
+        // Verify exact packet sequence for case 1 (tx 1..=5).
+        assert_eq!(sent[1].code, OperationCode::GET_DEVICE_PROP_DESC.0);
+        assert_eq!(sent[1].params, vec![u32::from(nikon_codes::LIVE_VIEW_AF_AREA.0)]);
+        assert_eq!(sent[2].kind, ContainerType::Command);
+        assert_eq!(sent[2].code, OperationCode::SET_DEVICE_PROP_VALUE.0);
+        assert_eq!(sent[2].params, vec![u32::from(nikon_codes::LIVE_VIEW_AF_AREA.0)]);
+        assert_eq!(sent[3].kind, ContainerType::Data);
+        assert_eq!(sent[3].payload, vec![2]);
+        assert_eq!(sent[4].code, OperationCode::GET_DEVICE_PROP_DESC.0);
+        assert_eq!(sent[4].params, vec![u32::from(nikon_codes::LIVE_VIEW_AF_AREA.0)]);
+        assert_eq!(sent[5].code, nikon_codes::CHANGE_AF_AREA.0);
+        assert_eq!(sent[5].params, vec![1200, 800]);
+        assert_eq!(sent[6].code, nikon_codes::AF_DRIVE.0);
+
+        // Verify case 2 commands (tx 6..=8).
+        assert_eq!(sent[7].code, OperationCode::GET_DEVICE_PROP_DESC.0);
+        assert_eq!(sent[8].code, nikon_codes::CHANGE_AF_AREA.0);
+        assert_eq!(sent[8].params, vec![1500, 900]);
+        assert_eq!(sent[9].code, nikon_codes::AF_DRIVE.0);
+
+        // Verify case 3 commands (tx 9..=11).
+        assert_eq!(sent[10].code, OperationCode::GET_DEVICE_PROP_DESC.0);
+        assert_eq!(sent[11].code, nikon_codes::CHANGE_AF_AREA.0);
+        assert_eq!(sent[11].params, vec![1600, 1000]);
+        assert_eq!(sent[12].code, nikon_codes::AF_DRIVE.0);
+
+        // Verify case 4 sends only ChangeAfArea before CloseSession (tx 12).
+        assert_eq!(sent[13].code, nikon_codes::CHANGE_AF_AREA.0);
+        assert_eq!(sent[13].params, vec![1700, 1100]);
+        assert_eq!(sent[14].code, OperationCode::CLOSE_SESSION.0);
+    }
+
+    #[test]
+    fn live_view_zoom_clamps_to_range_and_click_to_focus_uses_lv_prop() {
+        let (session, fake) = open_fake();
+
+        // Start Live View (preferred_size: None)
+        fake.push_response(ResponseCode::OK, 1, &[]); // DeviceReady
+        fake.push_response(ResponseCode::OK, 2, &[]); // StartLiveView
+        fake.push_response(ResponseCode::OK, 3, &[]); // DeviceReady
+        let mut lv = NikonLiveView::start_with_options(
+            session,
+            LiveViewOptions {
+                preferred_size: None,
+            },
+        )
+        .unwrap();
+
+        // set_live_view_zoom(99) clamps to 7 in range 0..=7.
+        let zoom_0 = encode_u8_range_desc(nikon_codes::LIVE_VIEW_IMAGE_ZOOM_RATIO, 0, 0, 7, 1);
+        let zoom_7 = encode_u8_range_desc(nikon_codes::LIVE_VIEW_IMAGE_ZOOM_RATIO, 7, 0, 7, 1);
+        fake.push_data(OperationCode::GET_DEVICE_PROP_DESC, 4, &zoom_0);
+        fake.push_response(ResponseCode::OK, 4, &[]);
+        fake.push_response(ResponseCode::OK, 5, &[]); // SetDevicePropValue(0xD1A3, 7)
+        fake.push_data(OperationCode::GET_DEVICE_PROP_DESC, 6, &zoom_7);
+        fake.push_response(ResponseCode::OK, 6, &[]);
+        let refreshed_zoom = lv.set_live_view_zoom(99).unwrap();
+        assert_eq!(refreshed_zoom.current_value, PropValue::UInt8(7));
+
+        // NikonLiveView::click_to_focus switches 0xD05D from Face-priority (0) to Normal-area (2).
+        let face_desc = encode_u8_enum_desc(nikon_codes::LIVE_VIEW_AF_AREA, 0, &[0, 1, 2, 3]);
+        let normal_desc = encode_u8_enum_desc(nikon_codes::LIVE_VIEW_AF_AREA, 2, &[0, 1, 2, 3]);
+        fake.push_data(OperationCode::GET_DEVICE_PROP_DESC, 7, &face_desc);
+        fake.push_response(ResponseCode::OK, 7, &[]);
+        fake.push_response(ResponseCode::OK, 8, &[]); // SetDevicePropValue(0xD05D, 2)
+        fake.push_data(OperationCode::GET_DEVICE_PROP_DESC, 9, &normal_desc);
+        fake.push_response(ResponseCode::OK, 9, &[]);
+        fake.push_response(ResponseCode::OK, 10, &[]); // ChangeAfArea
+        fake.push_response(ResponseCode::OK, 11, &[]); // AfDrive
+        let updated_af = lv.click_to_focus(2048, 1360, true).unwrap();
+        assert_eq!(
+            updated_af.as_ref().map(|d| &d.current_value),
+            Some(&PropValue::UInt8(2))
+        );
+
+        // Clean Drop sends EndLiveView + DeviceReady + CloseSession.
+        fake.push_response(ResponseCode::OK, 12, &[]);
+        fake.push_response(ResponseCode::OK, 13, &[]);
+        fake.push_response(ResponseCode::OK, 14, &[]);
+        drop(lv);
+
+        let sent = fake.sent();
+        assert_eq!(sent[4].code, OperationCode::GET_DEVICE_PROP_DESC.0);
+        assert_eq!(sent[4].params, vec![u32::from(nikon_codes::LIVE_VIEW_IMAGE_ZOOM_RATIO.0)]);
+        assert_eq!(sent[5].code, OperationCode::SET_DEVICE_PROP_VALUE.0);
+        assert_eq!(sent[5].params, vec![u32::from(nikon_codes::LIVE_VIEW_IMAGE_ZOOM_RATIO.0)]);
+        assert_eq!(sent[6].kind, ContainerType::Data);
+        assert_eq!(sent[6].payload, vec![7]);
+        assert_eq!(sent[7].code, OperationCode::GET_DEVICE_PROP_DESC.0);
+        assert_eq!(sent[9].code, OperationCode::SET_DEVICE_PROP_VALUE.0);
+        assert_eq!(sent[10].payload, vec![2]);
+        assert_eq!(sent[12].code, nikon_codes::CHANGE_AF_AREA.0);
+        assert_eq!(sent[12].params, vec![2048, 1360]);
+        assert_eq!(sent[13].code, nikon_codes::AF_DRIVE.0);
+    }
+
+    #[test]
+    fn restart_after_standby_recovers_active_after_not_live_view() {
+        let (session, fake) = open_fake();
+
+        // Start Live View (preferred_size: None)
+        fake.push_response(ResponseCode::OK, 1, &[]); // DeviceReady
+        fake.push_response(ResponseCode::OK, 2, &[]); // StartLiveView
+        fake.push_response(ResponseCode::OK, 3, &[]); // DeviceReady
+        let mut lv = NikonLiveView::start_with_options(
+            session,
+            LiveViewOptions {
+                preferred_size: None,
+            },
+        )
+        .unwrap();
+
+        // Standby timeout returns NOT_LIVE_VIEW (0xA00B), marking stream inactive.
+        fake.push_response(nikon_codes::NOT_LIVE_VIEW, 4, &[]);
+        assert!(lv.poll_frame().is_err());
+
+        // restart_after_standby re-applies 0xD1AC (ignoring unsupported), retries StartLiveView on DEVICE_BUSY, waits ready, sets active = true.
+        fake.push_response(nikon_codes::SET_PROPERTY_NOT_SUPPORTED, 5, &[]); // 0xD1AC ignored
+        fake.push_response(ResponseCode::DEVICE_BUSY, 6, &[]); // StartLiveView busy
+        fake.push_response(ResponseCode::OK, 7, &[]); // DeviceReady
+        fake.push_response(ResponseCode::OK, 8, &[]); // StartLiveView retry
+        fake.push_response(ResponseCode::OK, 9, &[]); // DeviceReady settle
+        lv.restart_after_standby(Some(LiveViewSize::Xga)).unwrap();
+
+        // Poll works again.
+        fake.push_response(ResponseCode::DEVICE_BUSY, 10, &[]);
+        assert_eq!(lv.poll_frame().unwrap(), None);
+
+        // Drop sends EndLiveView + DeviceReady + CloseSession, proving self.active == true.
+        fake.push_response(ResponseCode::OK, 11, &[]);
+        fake.push_response(ResponseCode::OK, 12, &[]);
+        fake.push_response(ResponseCode::OK, 13, &[]);
+        drop(lv);
+
+        let sent = fake.sent();
+        assert_eq!(sent[5].code, OperationCode::SET_DEVICE_PROP_VALUE.0);
+        assert_eq!(sent[5].params, vec![u32::from(nikon_codes::LIVE_VIEW_IMAGE_SIZE.0)]);
+        assert_eq!(sent[6].kind, ContainerType::Data);
+        assert_eq!(sent[6].payload, vec![LiveViewSize::Xga as u8]);
+        assert_eq!(sent[7].code, nikon_codes::START_LIVE_VIEW.0);
+        assert_eq!(sent[8].code, nikon_codes::DEVICE_READY.0);
+        assert_eq!(sent[9].code, nikon_codes::START_LIVE_VIEW.0);
+        assert_eq!(sent[10].code, nikon_codes::DEVICE_READY.0);
+        assert_eq!(sent[11].code, nikon_codes::GET_LIVE_VIEW_IMAGE.0);
+
+        let tail: Vec<u16> = sent.iter().rev().take(3).map(|p| p.code).collect();
+        assert_eq!(
+            tail,
+            vec![
+                OperationCode::CLOSE_SESSION.0,
+                nikon_codes::DEVICE_READY.0,
+                nikon_codes::END_LIVE_VIEW.0,
+            ]
+        );
     }
 }
