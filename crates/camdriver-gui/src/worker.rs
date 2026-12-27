@@ -12,12 +12,12 @@ use camdriver_frame::{
 };
 use camdriver_pipewire::{VirtualWebcam, VirtualWebcamConfig, VirtualWebcamStats};
 use camdriver_usb::{
-    CameraDescriptor, CameraSelector, LiveViewOptions, NikonLiveView, UsbPtpSession,
+    CameraDescriptor, CameraSelector, LiveViewOptions, NikonLiveView, UsbError, UsbPtpSession,
     select_af_f_value,
 };
 use ptp_core::{
-    DevicePropCode, DevicePropDesc, LensDriveDirection, LiveViewHeaderInfo, LiveViewSize,
-    ObjectFormatCode, PropValue, PtpError, ResponseCode, nikon,
+    DataTypeCode, DevicePropCode, DevicePropDesc, LensDriveDirection, LiveViewHeaderInfo,
+    LiveViewSize, ObjectFormatCode, PropValue, PtpError, ResponseCode, nikon,
 };
 
 /// Ordered list of exposure, color, and Live View AF properties surfaced in the inspector.
@@ -952,6 +952,7 @@ impl<'a> WorkerRuntime<'a> {
     }
 
     fn capture_ram(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        let live_view_active = self.session.is_live_view();
         let Some(session) = self.session.session_mut() else {
             return;
         };
@@ -982,15 +983,19 @@ impl<'a> WorkerRuntime<'a> {
                     ),
                 }
             }
-            Err(err) => Self::notice(
-                evt_tx,
-                NoticeKind::Error,
-                format!("Capture to RAM failed: {err}"),
-            ),
+            Err(err) => {
+                let ctx = probe_camera_action_context(session, live_view_active, &err, false);
+                Self::notice(
+                    evt_tx,
+                    NoticeKind::Error,
+                    describe_capture_error(CaptureTarget::Ram, &err, ctx),
+                );
+            }
         }
     }
 
     fn capture_card(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        let live_view_active = self.session.is_live_view();
         let Some(session) = self.session.session_mut() else {
             return;
         };
@@ -1004,15 +1009,19 @@ impl<'a> WorkerRuntime<'a> {
                 let (storages, captures) = read_storage_and_captures(session);
                 Self::emit(evt_tx, WorkerEvent::StorageUpdated { storages, captures });
             }
-            Err(err) => Self::notice(
-                evt_tx,
-                NoticeKind::Error,
-                format!("Capture to card failed: {err}"),
-            ),
+            Err(err) => {
+                let ctx = probe_camera_action_context(session, live_view_active, &err, false);
+                Self::notice(
+                    evt_tx,
+                    NoticeKind::Error,
+                    describe_capture_error(CaptureTarget::Card, &err, ctx),
+                );
+            }
         }
     }
 
     fn set_movie_recording(&mut self, start: bool, evt_tx: &Sender<WorkerEvent>) {
+        let live_view_active = self.session.is_live_view();
         let Some(session) = self.session.session_mut() else {
             return;
         };
@@ -1041,10 +1050,11 @@ impl<'a> WorkerRuntime<'a> {
             }
             Err(err) => {
                 Self::emit(evt_tx, WorkerEvent::MovieState(self.recording));
+                let ctx = probe_camera_action_context(session, live_view_active, &err, start);
                 Self::notice(
                     evt_tx,
                     NoticeKind::Error,
-                    format!("Movie recording failed: {err}"),
+                    describe_movie_error(start, &err, ctx),
                 );
             }
         }
@@ -1397,6 +1407,248 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureTarget {
+    Card,
+    Ram,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CameraActionContext {
+    live_view_active: bool,
+    /// Nikon `LiveViewSelector` (`0xD1A6`): `Some(0)` = Photo/Still, `Some(1)` = Movie.
+    live_view_selector: Option<u8>,
+    /// `Some(false)` when the camera reports zero storage volumes (no card inserted).
+    has_storage: Option<bool>,
+    /// Nikon `MovieRecProhibitCondition` (`0xD0A4`) bitmask, when non-zero.
+    movie_rec_prohibit: Option<u32>,
+}
+
+fn probe_camera_action_context(
+    session: &mut UsbPtpSession,
+    live_view_active: bool,
+    err: &UsbError,
+    check_movie_props: bool,
+) -> CameraActionContext {
+    let mut ctx = CameraActionContext {
+        live_view_active,
+        live_view_selector: None,
+        has_storage: None,
+        movie_rec_prohibit: None,
+    };
+
+    let should_probe = matches!(
+        err,
+        UsbError::Ptp(PtpError::DeviceResponse(
+            nikon::INVALID_STATUS
+                | nikon::NOT_LIVE_VIEW
+                | ResponseCode::ACCESS_DENIED
+                | ResponseCode::STORE_NOT_AVAILABLE
+        ))
+    );
+    if !should_probe {
+        return ctx;
+    }
+
+    if check_movie_props {
+        if let Ok(PropValue::UInt8(selector)) =
+            session.get_prop_value(nikon::LIVE_VIEW_SELECTOR, DataTypeCode::UINT8)
+        {
+            ctx.live_view_selector = Some(selector);
+        }
+        if let Ok(PropValue::UInt32(mask)) =
+            session.get_prop_value(nikon::MOVIE_REC_PROHIBIT_CONDITION, DataTypeCode::UINT32)
+            && mask != 0
+        {
+            ctx.movie_rec_prohibit = Some(mask);
+        }
+    }
+
+    if let Ok(ids) = session.storage_ids() {
+        ctx.has_storage = Some(!ids.is_empty());
+    }
+
+    ctx
+}
+
+fn friendly_usb_error(err: &UsbError) -> String {
+    match err {
+        UsbError::NoCameraFound => "no camera is connected".to_owned(),
+        UsbError::Timeout(_) => "the camera took too long to respond".to_owned(),
+        UsbError::Transfer(_) | UsbError::Io(_) => {
+            "USB communication with the camera failed — check the cable and try again".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::DEVICE_BUSY)) => {
+            "the camera is busy — wait a moment and try again".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::OPERATION_NOT_SUPPORTED)) => {
+            "this camera does not support this action over USB".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::STORE_FULL)) => {
+            "the memory card is full".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::STORE_READ_ONLY)) => {
+            "the memory card is write-protected".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::STORE_NOT_AVAILABLE)) => {
+            "no memory card is inserted".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::ACCESS_DENIED)) => {
+            "the camera denied this action in its current mode".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(nikon::INVALID_STATUS)) => {
+            "the camera is not ready for this action in its current mode".to_owned()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn describe_movie_error(start: bool, err: &UsbError, ctx: CameraActionContext) -> String {
+    if !start {
+        return match err {
+            UsbError::Ptp(PtpError::DeviceResponse(nikon::INVALID_STATUS)) => {
+                "Movie recording is not currently active.".to_owned()
+            }
+            UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::DEVICE_BUSY)) => {
+                "Camera is busy — try stopping recording again in a moment.".to_owned()
+            }
+            _ => format!("Could not stop movie recording: {}", friendly_usb_error(err)),
+        };
+    }
+
+    match err {
+        UsbError::Ptp(PtpError::DeviceResponse(nikon::NOT_LIVE_VIEW)) => {
+            "Turn on Live View before starting movie recording.".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(nikon::INVALID_STATUS))
+            if !ctx.live_view_active =>
+        {
+            "Turn on Live View before starting movie recording.".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(nikon::INVALID_STATUS))
+            if ctx.live_view_selector == Some(0) =>
+        {
+            "Camera is in Photo Live View mode. Switch the Live View selector on the camera to Movie mode, then try again.".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::STORE_NOT_AVAILABLE)) => {
+            "Cannot start movie recording: no memory card detected. Insert a memory card and try again.".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(
+            nikon::INVALID_STATUS | ResponseCode::ACCESS_DENIED,
+        )) if ctx.has_storage == Some(false) => {
+            "Cannot start movie recording: no memory card detected. Insert a memory card and try again.".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::STORE_FULL)) => {
+            "Cannot start movie recording: memory card is full.".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::STORE_READ_ONLY)) => {
+            "Cannot start movie recording: memory card is write-protected. Unlock the card switch and try again.".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(nikon::INVALID_STATUS)) => {
+            if let Some(mask) = ctx.movie_rec_prohibit {
+                if let Some(reason) = nikon::describe_movie_rec_prohibit_condition(mask) {
+                    return format!("Cannot start movie recording: {reason}.");
+                }
+                return format!(
+                    "Camera is blocking remote movie recording in its current state (prohibit flag 0x{mask:04X}). Check camera menu settings (such as HDMI output or exposure mode), or start recording from the camera body."
+                );
+            }
+            if ctx.live_view_selector == Some(1) && ctx.has_storage == Some(true) {
+                "Camera is blocking remote movie recording in its current state. Check camera menu settings (such as HDMI output or exposure mode), or start recording from the camera body.".to_owned()
+            } else {
+                "Camera cannot start movie recording right now. Switch the camera's Live View selector to Movie mode, make sure a writable memory card is inserted, and try again.".to_owned()
+            }
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::ACCESS_DENIED)) => {
+            "Camera blocked movie recording. Make sure a writable memory card is inserted and the camera is in Movie Live View mode.".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::DEVICE_BUSY)) => {
+            "Camera is busy — wait a moment and try recording again.".to_owned()
+        }
+        UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::OPERATION_NOT_SUPPORTED)) => {
+            "This camera does not support remote movie recording over USB.".to_owned()
+        }
+        _ => format!("Could not start movie recording: {}", friendly_usb_error(err)),
+    }
+}
+
+fn describe_capture_error(
+    target: CaptureTarget,
+    err: &UsbError,
+    ctx: CameraActionContext,
+) -> String {
+    match (target, err) {
+        (_, UsbError::Ptp(PtpError::DeviceResponse(nikon::OUT_OF_FOCUS))) => {
+            "Capture cancelled: camera could not lock focus.".to_owned()
+        }
+        (_, UsbError::Ptp(PtpError::DeviceResponse(nikon::SHUTTER_SPEED_BULB))) => {
+            "Cannot capture while shutter speed is set to Bulb.".to_owned()
+        }
+        (_, UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::DEVICE_BUSY))) => {
+            "Camera is busy — wait a moment and try capturing again.".to_owned()
+        }
+        (
+            CaptureTarget::Card,
+            UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::STORE_NOT_AVAILABLE)),
+        ) => "Cannot capture to card: no memory card detected. Insert a memory card and try again."
+            .to_owned(),
+        (
+            CaptureTarget::Card,
+            UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::ACCESS_DENIED)),
+        ) if ctx.has_storage == Some(false) => {
+            "Cannot capture to card: no memory card detected. Insert a memory card and try again."
+                .to_owned()
+        }
+        (CaptureTarget::Card, UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::STORE_FULL))) => {
+            "Cannot capture to card: memory card is full.".to_owned()
+        }
+        (
+            CaptureTarget::Card,
+            UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::STORE_READ_ONLY)),
+        ) => "Cannot capture to card: memory card is write-protected. Unlock the card switch and try again.".to_owned(),
+        (
+            CaptureTarget::Card,
+            UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::ACCESS_DENIED)),
+        ) if ctx.live_view_active => {
+            "Cannot capture to card right now. Make sure a writable memory card is inserted, or stop Live View and try again.".to_owned()
+        }
+        (
+            CaptureTarget::Card,
+            UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::ACCESS_DENIED)),
+        ) => "Cannot capture to card: make sure a writable memory card is inserted and unlocked."
+            .to_owned(),
+        (
+            CaptureTarget::Card,
+            UsbError::Ptp(PtpError::DeviceResponse(nikon::INVALID_STATUS)),
+        ) => "Camera cannot take a photo right now. Check the mode dial, lens attachment, and memory card, then try again.".to_owned(),
+        (CaptureTarget::Card, UsbError::Timeout(_)) => {
+            "Capture to card timed out waiting for the camera to finish.".to_owned()
+        }
+        (CaptureTarget::Card, _) => {
+            format!("Capture to card failed: {}", friendly_usb_error(err))
+        }
+        (
+            CaptureTarget::Ram,
+            UsbError::Ptp(PtpError::DeviceResponse(nikon::INVALID_STATUS)),
+        ) => "Camera cannot capture to computer right now. Check the mode dial and lens attachment, then try again.".to_owned(),
+        (
+            CaptureTarget::Ram,
+            UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::ACCESS_DENIED)),
+        ) => "Camera denied capture to computer. Check the shooting mode and lens attachment."
+            .to_owned(),
+        (
+            CaptureTarget::Ram,
+            UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::OPERATION_NOT_SUPPORTED)),
+        ) => "This camera does not support capturing directly to computer RAM over USB.".to_owned(),
+        (CaptureTarget::Ram, UsbError::Timeout(_)) => {
+            "Capture to computer timed out waiting for the image from the camera.".to_owned()
+        }
+        (CaptureTarget::Ram, _) => {
+            format!("Capture to RAM failed: {}", friendly_usb_error(err))
+        }
+    }
+}
+
 fn describe_set_prop_error(
     code: DevicePropCode,
     value: &PropValue,
@@ -1567,5 +1819,145 @@ mod tests {
             &access_denied,
         );
         assert!(generic_msg.starts_with("Failed to set "));
+    }
+
+    #[test]
+    fn describes_movie_recording_errors_in_plain_language() {
+        let invalid_status = UsbError::Ptp(PtpError::DeviceResponse(nikon::INVALID_STATUS));
+        let not_lv = UsbError::Ptp(PtpError::DeviceResponse(nikon::NOT_LIVE_VIEW));
+        let store_full = UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::STORE_FULL));
+
+        let lv_off = describe_movie_error(
+            true,
+            &invalid_status,
+            CameraActionContext {
+                live_view_active: false,
+                ..CameraActionContext::default()
+            },
+        );
+        assert!(lv_off.contains("Turn on Live View"));
+        assert!(!lv_off.contains("0xA004"));
+
+        let not_lv_msg = describe_movie_error(true, &not_lv, CameraActionContext::default());
+        assert!(not_lv_msg.contains("Turn on Live View"));
+
+        let photo_lv = describe_movie_error(
+            true,
+            &invalid_status,
+            CameraActionContext {
+                live_view_active: true,
+                live_view_selector: Some(0),
+                has_storage: Some(true),
+                movie_rec_prohibit: None,
+            },
+        );
+        assert!(photo_lv.contains("Photo Live View"));
+        assert!(photo_lv.contains("Movie mode"));
+        assert!(!photo_lv.contains("0xA004"));
+
+        let no_card = describe_movie_error(
+            true,
+            &invalid_status,
+            CameraActionContext {
+                live_view_active: true,
+                live_view_selector: Some(1),
+                has_storage: Some(false),
+                movie_rec_prohibit: None,
+            },
+        );
+        assert!(no_card.contains("no memory card"));
+
+        let lv_zoom_prohibit = describe_movie_error(
+            true,
+            &invalid_status,
+            CameraActionContext {
+                live_view_active: true,
+                live_view_selector: Some(1),
+                has_storage: Some(true),
+                movie_rec_prohibit: Some(0x1000),
+            },
+        );
+        assert!(lv_zoom_prohibit.contains("zoomed in"));
+
+        let d850_prohibit_0x4000 = describe_movie_error(
+            true,
+            &invalid_status,
+            CameraActionContext {
+                live_view_active: true,
+                live_view_selector: Some(1),
+                has_storage: Some(true),
+                movie_rec_prohibit: Some(0x4000),
+            },
+        );
+        assert!(d850_prohibit_0x4000.contains("0x4000"));
+        assert!(!d850_prohibit_0x4000.contains("Switch the camera's Live View selector"));
+        assert!(!d850_prohibit_0x4000.contains("0xA004"));
+
+        let generic_invalid = describe_movie_error(
+            true,
+            &invalid_status,
+            CameraActionContext {
+                live_view_active: true,
+                live_view_selector: None,
+                has_storage: Some(true),
+                movie_rec_prohibit: None,
+            },
+        );
+        assert!(generic_invalid.contains("Movie mode"));
+        assert!(!generic_invalid.contains("0xA004"));
+        assert!(!generic_invalid.contains("PTP device returned"));
+        assert!(!generic_invalid.contains("InvalidStatus"));
+
+        let full_msg = describe_movie_error(true, &store_full, CameraActionContext::default());
+        assert!(full_msg.contains("memory card is full"));
+
+        let stop_inactive =
+            describe_movie_error(false, &invalid_status, CameraActionContext::default());
+        assert!(stop_inactive.contains("not currently active"));
+    }
+
+    #[test]
+    fn describes_capture_errors_in_plain_language() {
+        let access_denied = UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::ACCESS_DENIED));
+        let out_of_focus = UsbError::Ptp(PtpError::DeviceResponse(nikon::OUT_OF_FOCUS));
+        let timeout = UsbError::Timeout("capture_to_sdram timed out");
+
+        let no_card = describe_capture_error(
+            CaptureTarget::Card,
+            &access_denied,
+            CameraActionContext {
+                live_view_active: true,
+                has_storage: Some(false),
+                ..CameraActionContext::default()
+            },
+        );
+        assert!(no_card.contains("no memory card"));
+        assert!(!no_card.contains("0x200F"));
+
+        let card_lv = describe_capture_error(
+            CaptureTarget::Card,
+            &access_denied,
+            CameraActionContext {
+                live_view_active: true,
+                has_storage: Some(true),
+                ..CameraActionContext::default()
+            },
+        );
+        assert!(card_lv.contains("stop Live View"));
+        assert!(!card_lv.contains("PTP protocol error"));
+
+        let af_fail = describe_capture_error(
+            CaptureTarget::Ram,
+            &out_of_focus,
+            CameraActionContext::default(),
+        );
+        assert!(af_fail.contains("lock focus"));
+
+        let ram_timeout = describe_capture_error(
+            CaptureTarget::Ram,
+            &timeout,
+            CameraActionContext::default(),
+        );
+        assert!(ram_timeout.contains("timed out"));
     }
 }

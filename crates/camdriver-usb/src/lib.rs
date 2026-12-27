@@ -46,7 +46,7 @@ impl fmt::Display for UsbError {
             {
                 write!(
                     f,
-                    "PTP device returned {code} — check exposure mode dial (P/S/A/M), lens attachment, memory card, and shutter state"
+                    "camera is not ready for this action ({code}) — check Live View/movie mode, exposure dial, lens, and memory card"
                 )
             }
             Self::Ptp(err) => write!(f, "PTP protocol error: {err}"),
@@ -1111,6 +1111,38 @@ mod tests {
         assert_eq!(sent[1].code, OperationCode::INITIATE_CAPTURE.0);
         assert_eq!(sent[1].params, vec![0, 0]);
         assert_eq!(sent[3].code, nikon_codes::GET_EVENT.0);
+    }
+
+    #[test]
+    fn capture_to_card_falls_back_to_nikon_rec_in_media_on_access_denied() {
+        let (mut session, fake) = open_fake();
+
+        // InitiateCapture(0, 0) rejected with AccessDenied during Nikon Live View
+        fake.push_response(ResponseCode::ACCESS_DENIED, 1, &[]);
+        // Fallback: Nikon::InitiateCaptureRecInMedia(0xFFFF_FFFF, 0)
+        fake.push_response(ResponseCode::OK, 2, &[]);
+        // wait_nikon_ready
+        fake.push_response(ResponseCode::OK, 3, &[]);
+        // Poll 1: OBJECT_ADDED(0x0001_000B)
+        fake.push_data(
+            nikon_codes::GET_EVENT,
+            4,
+            &encode_nikon_events(&[(EventCode::OBJECT_ADDED, 0x0001_000B)]),
+        );
+        fake.push_response(ResponseCode::OK, 4, &[]);
+        // Interrupt poll: CAPTURE_COMPLETE
+        fake.push_interrupt_event(EventCode::CAPTURE_COMPLETE, 0xFFFF_FFFF, &[]);
+
+        let handles = session.capture_to_card().unwrap();
+        assert_eq!(handles, vec![0x0001_000B]);
+
+        fake.push_response(ResponseCode::OK, 5, &[]);
+        drop(session);
+
+        let sent = fake.sent();
+        assert_eq!(sent[1].code, OperationCode::INITIATE_CAPTURE.0);
+        assert_eq!(sent[2].code, nikon_codes::INITIATE_CAPTURE_REC_IN_MEDIA.0);
+        assert_eq!(sent[2].params, vec![0xFFFF_FFFF, 0]);
     }
 
     #[test]

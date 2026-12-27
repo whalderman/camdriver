@@ -199,10 +199,22 @@ impl UsbPtpSession {
         Ok(())
     }
 
-    /// Triggers a still capture to the camera's memory card (`InitiateCapture` `0x100E`)
-    /// and returns the object handles reported by `ObjectAdded` (`0x4002`) events.
+    /// Triggers a still capture to the camera's memory card (`InitiateCapture` `0x100E`,
+    /// falling back to `Nikon::InitiateCaptureRecInMedia` `0x9207` when rejected during
+    /// Live View) and returns the object handles reported by `ObjectAdded` (`0x4002`) events.
     pub fn capture_to_card(&mut self) -> Result<Vec<u32>, UsbError> {
-        self.command(OperationCode::INITIATE_CAPTURE, &[0, 0])?;
+        match self.command(OperationCode::INITIATE_CAPTURE, &[0, 0]) {
+            Ok(_) => {}
+            Err(UsbError::Ptp(PtpError::DeviceResponse(
+                ResponseCode::ACCESS_DENIED | nikon::INVALID_STATUS,
+            ))) => {
+                // Nikon DSLRs (e.g. D850) reject standard InitiateCapture (0x100E)
+                // during Live View with AccessDenied; Nikon::InitiateCaptureRecInMedia
+                // (0x9207, params: [AF=-1, Media=0 (Card)]) succeeds in Live View.
+                self.command(nikon::INITIATE_CAPTURE_REC_IN_MEDIA, &[0xFFFF_FFFF, 0])?;
+            }
+            Err(err) => return Err(err),
+        }
         self.wait_nikon_ready_if_supported(CAPTURE_READY_TIMEOUT)?;
 
         let deadline = Instant::now() + CAPTURE_EVENT_TIMEOUT;

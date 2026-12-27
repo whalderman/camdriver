@@ -49,6 +49,9 @@ pub const PREVIEW_IMAGE_ADDED: EventCode = EventCode(0xC104);
 pub const LIVE_VIEW_AF_AREA: DevicePropCode = DevicePropCode(0xD05D);
 /// Live View AF focus mode (`0` = AF-S, `1`/`2` = AF-F, `3` = MF (Fixed), `4` = MF).
 pub const LIVE_VIEW_AF_FOCUS: DevicePropCode = DevicePropCode(0xD061);
+/// Bitmask reporting why movie recording to card is currently prohibited
+/// (`eNkMAIDMovRecInCardProhibit` on D850 and newer bodies).
+pub const MOVIE_REC_PROHIBIT_CONDITION: DevicePropCode = DevicePropCode(0xD0A4);
 pub const SHUTTER_SPEED: DevicePropCode = DevicePropCode(0xD100);
 pub const RECORDING_MEDIA: DevicePropCode = DevicePropCode(0xD10B);
 /// Autofocus mode (`0` = AF-S, `1` = AF-C, `2` = AF-A, `3` = MF (Fixed), `4` = MF).
@@ -248,6 +251,7 @@ pub const fn prop_name(code: DevicePropCode) -> Option<&'static str> {
     match code.0 {
         0xD05D => Some("Nikon::LiveViewAfArea"),
         0xD061 => Some("Nikon::LiveViewAfFocus"),
+        0xD0A4 => Some("Nikon::MovieRecProhibitCondition"),
         0xD100 => Some("Nikon::ShutterSpeed"),
         0xD10B => Some("Nikon::RecordingMedia"),
         0xD161 => Some("Nikon::AutofocusMode"),
@@ -258,6 +262,31 @@ pub const fn prop_name(code: DevicePropCode) -> Option<&'static str> {
         0xD1A9 => Some("Nikon::StartMovieRecProhibitCondition"),
         0xD1AC => Some("Nikon::LiveViewImageSize"),
         _ => None,
+    }
+}
+
+/// Translates known `eNkMAIDMovRecInCardProhibit` (`0xD0A4`) bitmask flags into
+/// a plain-language reason why movie recording to card is currently blocked.
+#[must_use]
+pub const fn describe_movie_rec_prohibit_condition(mask: u32) -> Option<&'static str> {
+    if mask & 0x0000_0001 != 0 {
+        Some("no memory card is inserted")
+    } else if mask & 0x0000_0002 != 0 {
+        Some("memory card error — check or replace the card")
+    } else if mask & 0x0000_0004 != 0 {
+        Some("memory card is not formatted")
+    } else if mask & 0x0000_0008 != 0 {
+        Some("memory card is full")
+    } else if mask & 0x0000_0800 != 0 {
+        Some("memory card is write-protected — unlock the card switch")
+    } else if mask & 0x0000_0400 != 0 {
+        Some("movie recording is already in progress")
+    } else if mask & 0x0000_1000 != 0 {
+        Some("Live View is zoomed in — zoom back out to 1×")
+    } else if mask & 0x0000_0380 != 0 {
+        Some("camera is still writing to the memory card — wait a moment")
+    } else {
+        None
     }
 }
 

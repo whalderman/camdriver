@@ -194,12 +194,11 @@ fn discover_endpoints(
                     }
                     (TransferType::Bulk, Direction::In) => {
                         bulk_in = Some(ep.address());
-                        bulk_in_max_packet = ep.max_packet_size().max(64);
+                        bulk_in_max_packet = ep.max_packet_size().max(1);
                     }
                     (TransferType::Interrupt, Direction::In) => {
                         interrupt_in = Some(ep.address());
-                        interrupt_in_max_packet =
-                            ep.max_packet_size().max(INT_BUFFER_MIN_CAPACITY);
+                        interrupt_in_max_packet = ep.max_packet_size().max(1);
                     }
                     _ => {}
                 }
@@ -272,14 +271,14 @@ impl UsbTransport {
             None => None,
         };
 
-        // Align bulk-IN buffer size to a multiple of max_packet_size.
-        let read_chunk_size =
-            READ_CHUNK_TARGET.div_ceil(addrs.bulk_in_max_packet) * addrs.bulk_in_max_packet;
+        // Align IN transfer buffer sizes to exact multiples of each endpoint's
+        // max_packet_size; nusb rejects unaligned IN requests with InvalidArgument.
+        let read_chunk_size = align_in_chunk_size(READ_CHUNK_TARGET, addrs.bulk_in_max_packet);
+        let int_chunk_size =
+            align_in_chunk_size(INT_BUFFER_MIN_CAPACITY, addrs.interrupt_in_max_packet);
         let out_buf = Some(ep_out.allocate(OUT_BUFFER_CAPACITY));
         let in_buf = Some(ep_in.allocate(read_chunk_size));
-        let event_buf = ep_int
-            .as_ref()
-            .map(|ep| ep.allocate(addrs.interrupt_in_max_packet));
+        let event_buf = ep_int.as_ref().map(|ep| ep.allocate(int_chunk_size));
 
         Ok(Self {
             _interface: interface,
@@ -287,7 +286,7 @@ impl UsbTransport {
             ep_in,
             ep_int,
             read_chunk_size,
-            int_chunk_size: addrs.interrupt_in_max_packet,
+            int_chunk_size,
             out_buf,
             in_buf,
             event_buf,
@@ -365,5 +364,38 @@ impl PtpTransport for UsbTransport {
             Err(TransferError::Cancelled) => Ok(false),
             Err(err) => Err(err.into()),
         }
+    }
+}
+
+/// Rounds `target` up to the nearest non-zero multiple of `max_packet_size`.
+const fn align_in_chunk_size(target: usize, max_packet_size: usize) -> usize {
+    let mps = if max_packet_size == 0 {
+        1
+    } else {
+        max_packet_size
+    };
+    let min_target = if target == 0 { mps } else { target };
+    min_target.div_ceil(mps) * mps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligns_in_transfer_chunk_sizes_to_endpoint_max_packet_size() {
+        // Nikon interrupt IN endpoints commonly use wMaxPacketSize = 28 (0x1C),
+        // which does not divide 64 evenly and previously triggered InvalidArgument.
+        for mps in [1, 8, 16, 28, 40, 64, 512, 1024] {
+            let int_len = align_in_chunk_size(INT_BUFFER_MIN_CAPACITY, mps);
+            assert!(int_len >= INT_BUFFER_MIN_CAPACITY);
+            assert_eq!(int_len % mps, 0);
+
+            let bulk_len = align_in_chunk_size(READ_CHUNK_TARGET, mps);
+            assert!(bulk_len >= READ_CHUNK_TARGET);
+            assert_eq!(bulk_len % mps, 0);
+        }
+        assert_eq!(align_in_chunk_size(64, 28), 84);
+        assert_eq!(align_in_chunk_size(64, 0), 64);
     }
 }
