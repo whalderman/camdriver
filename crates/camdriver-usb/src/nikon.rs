@@ -1,15 +1,67 @@
-//! Nikon vendor-extension Live View session controller (`0x9201`–`0x9203`, `0x90C8`).
+//! Nikon vendor-extension Live View, focus, movie, event, and capture controls.
 
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ptp_core::nikon::{self, LiveViewFrame};
-use ptp_core::{PtpError, ResponseCode};
+use ptp_core::nikon::{self, LensDriveDirection, LiveViewFrame, LiveViewSize};
+use ptp_core::{EventCode, EventRecord, ObjectInfo, OperationCode, PropValue, PtpError, ResponseCode};
 
 use crate::{UsbError, UsbPtpSession};
 
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(15);
+const CAPTURE_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const CAPTURE_EVENT_TIMEOUT: Duration = Duration::from_secs(15);
+const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const LIVE_VIEW_PAYLOAD_CAPACITY: usize = 512 * 1024;
+const MAX_LENS_DRIVE_STEP: u16 = 32_767;
+
+/// Configuration options for starting a [`NikonLiveView`] stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveViewOptions {
+    /// Preferred Live View JPEG size (`0xD1AC`), or `None` to leave the camera setting unchanged.
+    pub preferred_size: Option<LiveViewSize>,
+}
+
+impl Default for LiveViewOptions {
+    fn default() -> Self {
+        Self {
+            preferred_size: Some(LiveViewSize::Xga),
+        }
+    }
+}
+
+fn is_ignorable_lv_size_error(err: &UsbError) -> bool {
+    matches!(
+        err,
+        UsbError::Ptp(PtpError::DeviceResponse(code))
+            if matches!(
+                *code,
+                ResponseCode::DEVICE_PROP_NOT_SUPPORTED
+                    | ResponseCode::OPERATION_NOT_SUPPORTED
+                    | ResponseCode::ACCESS_DENIED
+                    | ResponseCode::INVALID_PARAMETER
+                    | ResponseCode::PARAMETER_NOT_SUPPORTED
+                    | nikon::SET_PROPERTY_NOT_SUPPORTED
+                    | nikon::INVALID_STATUS
+            )
+    )
+}
+
+fn record_card_event(event: EventRecord, handles: &mut Vec<u32>, complete: &mut bool) {
+    match event.code {
+        EventCode::OBJECT_ADDED => {
+            if let Some(&handle) = event.params().first()
+                && !handles.contains(&handle)
+            {
+                handles.push(handle);
+            }
+        }
+        EventCode::CAPTURE_COMPLETE => {
+            *complete = true;
+        }
+        _ => {}
+    }
+}
 
 impl UsbPtpSession {
     /// Polls Nikon `DeviceReady` (`0x90C8`) until the camera reports `OK` or `timeout` elapses.
@@ -28,6 +80,165 @@ impl UsbPtpSession {
             }
         }
     }
+
+    fn wait_nikon_ready_if_supported(&mut self, timeout: Duration) -> Result<(), UsbError> {
+        match self.wait_nikon_ready(timeout) {
+            Err(UsbError::Ptp(PtpError::DeviceResponse(
+                ResponseCode::OPERATION_NOT_SUPPORTED,
+            ))) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// Polls the Nikon vendor event queue via `Nikon::GetEvent` (`0x90C7`).
+    pub fn poll_nikon_events(&mut self) -> Result<Box<[EventRecord]>, UsbError> {
+        self.with_read_scratch(nikon::GET_EVENT, &[], |payload| {
+            Ok(ptp_core::event::nikon::parse_event_payload(payload)?)
+        })
+    }
+
+    /// Drives the lens focus motor manually via `Nikon::DriveLens` (`0x9204`).
+    ///
+    /// `step` is clamped to `1..=32_767`.
+    pub fn drive_lens(
+        &mut self,
+        direction: LensDriveDirection,
+        step: u16,
+    ) -> Result<(), UsbError> {
+        let clamped = u32::from(step.clamp(1, MAX_LENS_DRIVE_STEP));
+        self.command(nikon::DRIVE_LENS, &[direction as u32, clamped])?;
+        Ok(())
+    }
+
+    /// Triggers autofocus via `Nikon::AfDrive` (`0x90C1`) and waits for completion.
+    pub fn autofocus(&mut self) -> Result<(), UsbError> {
+        self.command(nikon::AF_DRIVE, &[])?;
+        self.wait_nikon_ready(Duration::from_secs(5))
+    }
+
+    /// Cancels an active autofocus drive via `Nikon::AfDriveCancel` (`0x9206`).
+    pub fn cancel_autofocus(&mut self) -> Result<(), UsbError> {
+        self.command(nikon::AF_DRIVE_CANCEL, &[])?;
+        Ok(())
+    }
+
+    /// Moves the Live View AF area via `Nikon::ChangeAfArea` (`0x9205`, no data phase).
+    pub fn set_af_area(&mut self, x: u32, y: u32) -> Result<(), UsbError> {
+        self.command(nikon::CHANGE_AF_AREA, &[x, y])?;
+        Ok(())
+    }
+
+    /// Starts movie recording to the memory card via `Nikon::StartMovieRecInCard` (`0x920A`).
+    pub fn start_movie_rec(&mut self) -> Result<(), UsbError> {
+        self.command(nikon::START_MOVIE_REC_IN_CARD, &[])?;
+        Ok(())
+    }
+
+    /// Stops movie recording via `Nikon::EndMovieRec` (`0x920B`).
+    pub fn stop_movie_rec(&mut self) -> Result<(), UsbError> {
+        self.command(nikon::END_MOVIE_REC, &[])?;
+        Ok(())
+    }
+
+    /// Triggers a still capture to the camera's memory card (`InitiateCapture` `0x100E`)
+    /// and returns the object handles reported by `ObjectAdded` (`0x4002`) events.
+    pub fn capture_to_card(&mut self) -> Result<Vec<u32>, UsbError> {
+        self.command(OperationCode::INITIATE_CAPTURE, &[0, 0])?;
+        self.wait_nikon_ready_if_supported(CAPTURE_READY_TIMEOUT)?;
+
+        let deadline = Instant::now() + CAPTURE_EVENT_TIMEOUT;
+        let mut handles = Vec::new();
+        let mut complete = false;
+
+        loop {
+            match self.poll_nikon_events() {
+                Ok(events) => {
+                    for event in events {
+                        record_card_event(event, &mut handles, &mut complete);
+                    }
+                }
+                Err(UsbError::Ptp(PtpError::DeviceResponse(
+                    ResponseCode::OPERATION_NOT_SUPPORTED | ResponseCode::DEVICE_BUSY,
+                ))) => {}
+                Err(err) => return Err(err),
+            }
+
+            if complete {
+                return Ok(handles);
+            }
+            if Instant::now() >= deadline {
+                return if handles.is_empty() {
+                    Err(UsbError::Timeout(
+                        "capture_to_card timed out waiting for CaptureComplete (0x400D)",
+                    ))
+                } else {
+                    Ok(handles)
+                };
+            }
+
+            let poll_start = Instant::now();
+            if let Some(evt) = self.poll_interrupt_event(CAPTURE_POLL_INTERVAL)? {
+                record_card_event(EventRecord::from(evt), &mut handles, &mut complete);
+                if complete {
+                    return Ok(handles);
+                }
+            } else if poll_start.elapsed() < CAPTURE_POLL_INTERVAL {
+                thread::sleep(CAPTURE_POLL_INTERVAL.saturating_sub(poll_start.elapsed()));
+            }
+        }
+    }
+
+    /// Triggers a tethered capture directly into camera SDRAM
+    /// (`Nikon::InitiateCaptureRecInSdram` `0x90C0`), waits for
+    /// `Nikon::ObjectAddedInSDRAM` (`0xC101`), and downloads the object info and bytes.
+    pub fn capture_to_sdram(&mut self) -> Result<(ObjectInfo, Vec<u8>), UsbError> {
+        self.command(nikon::INITIATE_CAPTURE_REC_IN_SDRAM, &[0xFFFF_FFFF])?;
+        self.wait_nikon_ready(CAPTURE_READY_TIMEOUT)?;
+
+        let deadline = Instant::now() + CAPTURE_EVENT_TIMEOUT;
+        let handle = loop {
+            let mut found = None;
+
+            match self.poll_nikon_events() {
+                Ok(events) => {
+                    for event in events {
+                        if event.code == nikon::OBJECT_ADDED_IN_SDRAM
+                            && let Some(&h) = event.params().first()
+                        {
+                            found = Some(h);
+                        }
+                    }
+                }
+                Err(UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::DEVICE_BUSY))) => {}
+                Err(err) => return Err(err),
+            }
+
+            if let Some(h) = found {
+                break h;
+            }
+            if Instant::now() >= deadline {
+                return Err(UsbError::Timeout(
+                    "capture_to_sdram timed out waiting for ObjectAddedInSDRAM (0xC101)",
+                ));
+            }
+
+            let poll_start = Instant::now();
+            if let Some(evt) = self.poll_interrupt_event(CAPTURE_POLL_INTERVAL)? {
+                if evt.code == nikon::OBJECT_ADDED_IN_SDRAM
+                    && let Some(&h) = evt.params().first()
+                {
+                    break h;
+                }
+            } else if poll_start.elapsed() < CAPTURE_POLL_INTERVAL {
+                thread::sleep(CAPTURE_POLL_INTERVAL.saturating_sub(poll_start.elapsed()));
+            }
+        };
+
+        let info = self.object_info(handle)?;
+        let mut data = Vec::new();
+        self.get_object(handle, &mut data)?;
+        Ok((info, data))
+    }
 }
 
 /// RAII handle for an active Nikon Live View stream.
@@ -42,16 +253,29 @@ pub struct NikonLiveView {
 }
 
 impl NikonLiveView {
-    /// Starts Nikon Live View (`0x9201`) and waits for the mirror/sensor to settle.
-    pub fn start(mut session: UsbPtpSession) -> Result<Self, UsbError> {
+    /// Starts Nikon Live View (`0x9201`) using [`LiveViewOptions::default`] (prefers XGA).
+    pub fn start(session: UsbPtpSession) -> Result<Self, UsbError> {
+        Self::start_with_options(session, LiveViewOptions::default())
+    }
+
+    /// Starts Nikon Live View (`0x9201`) with explicit [`LiveViewOptions`].
+    ///
+    /// When `options.preferred_size` is `Some`, attempts to set
+    /// `Nikon::LiveViewImageSize` (`0xD1AC`) first, ignoring unsupported or
+    /// read-only property responses gracefully.
+    pub fn start_with_options(
+        mut session: UsbPtpSession,
+        options: LiveViewOptions,
+    ) -> Result<Self, UsbError> {
         // Ignore OperationNotSupported so callers get the real error from StartLiveView.
-        if let Err(err) = session.wait_nikon_ready(Duration::from_secs(2))
-            && !matches!(
-                err,
-                UsbError::Ptp(PtpError::DeviceResponse(
-                    ResponseCode::OPERATION_NOT_SUPPORTED
-                ))
+        session.wait_nikon_ready_if_supported(Duration::from_secs(2))?;
+
+        if let Some(size) = options.preferred_size
+            && let Err(err) = session.set_prop_value(
+                nikon::LIVE_VIEW_IMAGE_SIZE,
+                &PropValue::UInt8(size as u8),
             )
+            && !is_ignorable_lv_size_error(&err)
         {
             return Err(err);
         }
@@ -79,6 +303,12 @@ impl NikonLiveView {
             active: true,
             session,
         })
+    }
+
+    /// Returns a mutable reference to the underlying [`UsbPtpSession`] so
+    /// properties, focus, and movie controls can be adjusted while streaming.
+    pub fn session_mut(&mut self) -> &mut UsbPtpSession {
+        &mut self.session
     }
 
     /// Requests the next Live View frame via `GetLiveViewImage` (`0x9203`).
