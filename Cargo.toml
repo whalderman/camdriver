@@ -6,6 +6,7 @@ members = [
     "crates/camdriver-frame",
     "crates/camdriver-pipewire",
     "crates/camdriver-cli",
+    "crates/camdriver-gui",
 ]
 
 [workspace.package]
