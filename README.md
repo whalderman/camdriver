@@ -1,30 +1,138 @@
 # camdriver
 
-Cross-platform user-space PTP (ISO 15740) camera driver and virtual webcam.
+Cross-platform user-space PTP (ISO 15740) camera driver, CLI, desktop GUI, and `PipeWire` virtual webcam.
 
 ## Architecture
 
-- **`crates/ptp-core`** — Pure, sans-I/O PTP container framing, standard operations, dataset parsers, and isolated vendor-extension modules (e.g. `nikon`, including Nikon vendor response codes and a zero-copy `GetLiveViewImage` (`0x9203`) frame parser). Zero OS or USB dependencies.
-- **`crates/camdriver-usb`** — Cross-platform USB Still Image Class (`0x06/0x01/0x01`) transport and PTP session/transaction runner built on `nusb`, with reusable zero-copy DMA bulk buffers (`Endpoint::allocate`) and an RAII `NikonLiveView` controller (`0x9201` StartLiveView, `0x90C8` DeviceReady, `0x9203` GetLiveViewImage, `0x9202` EndLiveView on drop).
-- **`crates/camdriver-cli`** — Command-line tool (`camdriver`) with a SIMD-accelerated `zune-jpeg` decoder (`YUY2`, `BGRx`, `RGB`, `RGBA` output) and a native Linux PipeWire virtual camera node (`Video/Source`, `media.role=Camera`).
+The workspace is split into 6 focused crates:
+
+- **`crates/ptp-core`** — Pure, sans-I/O PTP container framing, standard codes, dataset parsers (`DeviceInfo`, `DevicePropDesc`, `StorageInfo`, `ObjectInfo`, `EventRecord`), property value encoding/formatting, and isolated vendor extensions (`nikon`, including `GetLiveViewImage` `0x9203` frame and header telemetry parsing). Zero OS or USB dependencies.
+- **`crates/camdriver-usb`** — Cross-platform USB Still Image Class (`0x06/0x01/0x01`) transport and PTP session runner built on `nusb`, with reusable DMA bulk buffers, multi-camera selection (`CameraSelector`), property/storage/object transactions, tethered capture, focus controls, event polling, and an RAII `NikonLiveView` controller (`0x9201` StartLiveView, `0x90C8` DeviceReady, `0x9203` GetLiveViewImage, `0x9202` EndLiveView on drop).
+- **`crates/camdriver-frame`** — SIMD-accelerated `zune-jpeg` decoder and raw video pixel converter supporting `YUY2`, `NV12`, `BGRx`, `RGB`, and `RGBA` with reusable scratch buffers for zero-churn streaming.
+- **`crates/camdriver-pipewire`** — Cross-platform `PipeWire` virtual webcam publisher (`Video/Source`, `media.role=Camera`) running on a dedicated `MainLoop` thread with an `O(1)` buffer-swap mailbox (and a clean non-Linux stub).
+- **`crates/camdriver-cli`** — Command-line tool (`camdriver`) for camera discovery, diagnostics, property inspection/editing, focus driving, tethered capture, storage management, live event monitoring, and XGA `PipeWire` virtual webcam streaming.
+- **`crates/camdriver-gui`** — Desktop GUI application providing live preview, interactive camera controls, tethering, and virtual webcam toggles (including a hardware-free `--demo` mode).
 
 ## Quick Start
 
 ```bash
+# Run workspace tests
 cargo test
+
+# Launch the desktop GUI (or add --demo to run without physical hardware)
+cargo run --release -p camdriver-gui
+cargo run --release -p camdriver-gui -- --demo
+
+# List connected USB PTP cameras
 cargo run -p camdriver-cli -- list
-cargo run -p camdriver-cli -- info
-cargo run --release -p camdriver-cli -- webcam
 ```
 
-### Webcam Options
+## CLI Reference
+
+All commands accept a global camera selector before the subcommand:
 
 ```bash
-# Stream at a custom frame rate (1..=60 fps, default 30)
-cargo run --release -p camdriver-cli -- webcam --fps 30
-
-# Stop automatically after capturing N frames (useful for testing)
-cargo run --release -p camdriver-cli -- webcam --fps 30 --frames 90
+camdriver [--camera <serial|vid:pid|#index>] <command> [options]
 ```
 
-On Linux, `camdriver webcam` publishes a PipeWire `Video/Source` node (for example, `camdriver.nikon_d850` / `"Nikon D850 (camdriver)"`) so browsers, OBS Studio, and conferencing apps can select the camera without kernel modules (`v4l2loopback`) or root privileges.
+Accepted selectors:
+- `first` (default when omitted)
+- `vid:pid` (hex, e.g. `04b0:0441` or `0x04B0:0x0441`)
+- `serial:<id>` (e.g. `serial:1234567`)
+- `#index` or `index:<n>` or `<n>` (zero-based index from `camdriver list`, e.g. `#0`)
+
+### Discovery, Info, and Events
+
+```bash
+# List detected USB PTP cameras with index, VID:PID, serial, and interface
+camdriver list
+
+# Inspect device info, capabilities, battery level, storage summary, and operations
+camdriver info
+camdriver --camera 04b0:0441 info
+
+# Poll USB interrupt events and Nikon GetEvent (0x90C7) until Ctrl-C or N seconds
+camdriver events
+camdriver events --seconds 15
+```
+
+### Properties (`props`, `get`, `set`, `reset`)
+
+Properties accept aliases (`iso`, `shutter`, `aperture`, `wb`, `exp-comp`, `program`, `focus-mode`, `metering`, `flash`, `battery`, `image-size`, `compression`, `still-mode`, `burst`, `lv-size`, `lv-zoom`, `recording-media`) or hexadecimal codes (`0x500F`, `0xD1AC`).
+
+```bash
+# Show formatted table of all supported properties
+camdriver props
+
+# Detailed readout with raw/formatted values and full enum/range choices
+camdriver get iso
+camdriver get 0x500F
+
+# Parse, validate against enum/range constraints, write, and read back
+camdriver set iso 800
+camdriver set exp-comp -333
+camdriver set lv-size 3
+
+# Reset a property to its factory default
+camdriver reset wb
+```
+
+### Focus and Capture (`focus`, `capture`)
+
+```bash
+# Trigger autofocus or cancel an active AF drive
+camdriver focus auto
+camdriver focus cancel
+
+# Drive manual focus motor closer or farther (step 1..=32767)
+camdriver focus near 500
+camdriver focus far 250
+
+# Move Live View AF area point
+camdriver focus area 4128 2752
+
+# Tethered capture to SDRAM (default) saved with the camera's filename
+camdriver capture
+camdriver capture --sdram --out ./shot.jpg
+
+# Trigger capture to the camera memory card (optionally download immediately)
+camdriver capture --card
+camdriver capture --card --out ./captures/
+```
+
+### Storage and Objects (`files`, `download`, `delete`)
+
+Handles and storage IDs accept decimal or `0x...` hexadecimal notation.
+
+```bash
+# List all storage volumes and stored objects
+camdriver files
+camdriver files --storage 0x00010001
+
+# Download an object or its embedded thumbnail
+camdriver download 0x10002
+camdriver download 0x10002 --out ./photo.jpg
+camdriver download 0x10002 --thumb
+
+# Delete an object handle from camera storage
+camdriver delete 0x10002
+```
+
+### Virtual Webcam (`webcam`)
+
+On Linux, `camdriver webcam` publishes a `PipeWire` `Video/Source` node (for example, `camdriver.nikon_d850` / `"Nikon D850 (camdriver)"`) so browsers, OBS Studio, and conferencing apps can select the camera without `v4l2loopback` kernel modules or root privileges.
+
+By default, Live View requests `XGA` (`LiveViewSize::Xga`, outputting `1024x680` JPEG on a Nikon D850) and starts with `YUY2`, negotiating `NV12`, `BGRx`, `RGB`, or `RGBA` dynamically with consumers. Press `Ctrl-C` for graceful teardown (`EndLiveView` + `CloseSession`).
+
+```bash
+# Default: XGA (1024x680 on D850) at 30 fps
+cargo run --release -p camdriver-cli -- webcam
+
+# Custom frame rate (1..=60 fps) and Live View size preset (xga | vga | qvga)
+cargo run --release -p camdriver-cli -- webcam --fps 30 --size xga
+cargo run --release -p camdriver-cli -- webcam --fps 60 --size vga
+cargo run --release -p camdriver-cli -- webcam --size qvga
+
+# Stop automatically after capturing N frames (useful for smoke testing)
+cargo run --release -p camdriver-cli -- webcam --fps 30 --size xga --frames 90
+```
