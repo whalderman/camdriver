@@ -694,6 +694,20 @@ const fn nikon_autofocus_mode_name(v: u64) -> Option<&'static str> {
     }
 }
 
+/// Returns `false` for vendor enum values that strictly mirror a physical
+/// hardware switch state and cannot be written over PTP (for example Nikon's
+/// `MF (Fixed)` value on `0xD061`, `0xD161`, and `0x500A`).
+#[must_use]
+pub const fn is_prop_value_writable(code: DevicePropCode, val: &PropValue) -> bool {
+    !matches!(
+        (code, val),
+        (
+            nikon::LIVE_VIEW_AF_FOCUS | nikon::AUTOFOCUS_MODE,
+            PropValue::UInt8(3)
+        ) | (DevicePropCode::FOCUS_MODE, PropValue::UInt16(0x8013))
+    )
+}
+
 /// Parses a human-friendly label (e.g. `"af-f"`, `"face-priority"`, `"ISO 400"`,
 /// `"f/2.8"`) against the descriptor's allowed enum or small discrete range values,
 /// falling back to [`PropValue::parse_str`] for raw numeric/string literals.
@@ -704,19 +718,33 @@ pub fn parse_prop_value_for_desc(desc: &DevicePropDesc, input: &str) -> Result<P
     match &desc.form {
         PropForm::Enum(items) => {
             if let Some(matched) = find_named_value(desc.code, items.iter().cloned(), &lower) {
-                return Ok(matched);
+                return validate_writable_named_value(desc, matched);
             }
         }
         PropForm::Range { min, max, step } => {
             let discrete = expand_discrete_range(desc.data_type, min, max, step, 64);
             if let Some(matched) = find_named_value(desc.code, discrete.into_iter(), &lower) {
-                return Ok(matched);
+                return validate_writable_named_value(desc, matched);
             }
         }
         PropForm::None => {}
     }
 
     PropValue::parse_str(desc.data_type, trimmed)
+}
+
+fn validate_writable_named_value(
+    desc: &DevicePropDesc,
+    value: PropValue,
+) -> Result<PropValue, PtpError> {
+    if is_prop_value_writable(desc.code, &value) {
+        Ok(value)
+    } else {
+        Err(PtpError::InvalidPropertyValue {
+            data_type: desc.data_type.0,
+            reason: "MF (Fixed) reflects the physical lens/body AF/M switch and cannot be set via software",
+        })
+    }
 }
 
 fn find_named_value(
@@ -729,6 +757,9 @@ fn find_named_value(
         let label = format_prop_value(code, &candidate).to_ascii_lowercase();
         if label == query_lower {
             return Some(candidate);
+        }
+        if !is_prop_value_writable(code, &candidate) {
+            continue;
         }
         if prefix_match.is_none()
             && !query_lower.is_empty()
@@ -1042,6 +1073,52 @@ mod tests {
             parse_prop_value_for_desc(&lv_af_desc, "0").unwrap(),
             PropValue::UInt8(0)
         );
+        assert_eq!(
+            parse_prop_value_for_desc(&lv_af_desc, "mf").unwrap(),
+            PropValue::UInt8(4)
+        );
+        assert!(matches!(
+            parse_prop_value_for_desc(&lv_af_desc, "MF (Fixed)"),
+            Err(PtpError::InvalidPropertyValue { .. })
+        ));
+
+        let lv_af_without_m_sel = DevicePropDesc {
+            form: PropForm::Enum(Box::new([
+                PropValue::UInt8(0),
+                PropValue::UInt8(2),
+                PropValue::UInt8(3),
+            ])),
+            ..lv_af_desc.clone()
+        };
+        assert!(matches!(
+            parse_prop_value_for_desc(&lv_af_without_m_sel, "mf"),
+            Err(PtpError::InvalidPropertyValue { .. })
+        ));
+
+        assert!(!is_prop_value_writable(
+            nikon::LIVE_VIEW_AF_FOCUS,
+            &PropValue::UInt8(3)
+        ));
+        assert!(!is_prop_value_writable(
+            nikon::AUTOFOCUS_MODE,
+            &PropValue::UInt8(3)
+        ));
+        assert!(!is_prop_value_writable(
+            DevicePropCode::FOCUS_MODE,
+            &PropValue::UInt16(0x8013)
+        ));
+        assert!(is_prop_value_writable(
+            nikon::LIVE_VIEW_AF_FOCUS,
+            &PropValue::UInt8(0)
+        ));
+        assert!(is_prop_value_writable(
+            nikon::LIVE_VIEW_AF_FOCUS,
+            &PropValue::UInt8(2)
+        ));
+        assert!(is_prop_value_writable(
+            nikon::LIVE_VIEW_AF_FOCUS,
+            &PropValue::UInt8(4)
+        ));
 
         let lv_area_desc = DevicePropDesc {
             code: nikon::LIVE_VIEW_AF_AREA,

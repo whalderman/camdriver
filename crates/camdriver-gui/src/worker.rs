@@ -17,7 +17,7 @@ use camdriver_usb::{
 };
 use ptp_core::{
     DevicePropCode, DevicePropDesc, LensDriveDirection, LiveViewHeaderInfo, LiveViewSize,
-    ObjectFormatCode, PropValue, nikon,
+    ObjectFormatCode, PropValue, PtpError, ResponseCode, nikon,
 };
 
 /// Ordered list of exposure, color, and Live View AF properties surfaced in the inspector.
@@ -584,12 +584,16 @@ impl<'a> WorkerRuntime<'a> {
             SessionState::Idle { session, .. } => session.set_prop_value(code, value)?,
             SessionState::LiveView { lv, .. } => lv.set_live_view_prop(code, value)?,
         }
+        self.sync_prop_desc(code, evt_tx);
+        Ok(())
+    }
+
+    fn sync_prop_desc(&mut self, code: DevicePropCode, evt_tx: &Sender<WorkerEvent>) {
         if let Some(session) = self.session.session_mut()
             && let Ok(desc) = session.get_prop_desc(code)
         {
             Self::emit(evt_tx, WorkerEvent::PropUpdated(desc));
         }
-        Ok(())
     }
 
     fn connect(
@@ -832,11 +836,14 @@ impl<'a> WorkerRuntime<'a> {
                     self.continuous_af.reset();
                     Self::emit(evt_tx, WorkerEvent::LiveViewState { active: true, size });
                 }
-                Err(err) => Self::notice(
-                    evt_tx,
-                    NoticeKind::Warning,
-                    format!("Live View size change failed: {err}"),
-                ),
+                Err(err) => {
+                    self.sync_prop_desc(nikon::LIVE_VIEW_IMAGE_SIZE, evt_tx);
+                    Self::notice(
+                        evt_tx,
+                        NoticeKind::Warning,
+                        format!("Live View size change failed: {err}"),
+                    );
+                }
             }
         } else {
             Self::emit(
@@ -913,12 +920,28 @@ impl<'a> WorkerRuntime<'a> {
         evt_tx: &Sender<WorkerEvent>,
     ) {
         if let Err(err) = self.apply_prop_smart(code, value, evt_tx) {
+            self.sync_prop_desc(code, evt_tx);
             Self::notice(
                 evt_tx,
                 NoticeKind::Warning,
-                format!("Failed to set {code}: {err}"),
+                describe_set_prop_error(code, value, &err),
             );
             return;
+        }
+        if code == nikon::LIVE_VIEW_AF_FOCUS
+            && self.continuous_af_enabled
+            && !matches!(value, PropValue::UInt8(1 | 2))
+        {
+            self.continuous_af_enabled = false;
+            self.continuous_af.reset();
+            if self.af_in_flight.is_some()
+                && let Some(session) = self.session.session_mut()
+            {
+                let _ = session.cancel_autofocus();
+                self.af_in_flight = None;
+                Self::emit(evt_tx, WorkerEvent::AutofocusActive(false));
+            }
+            Self::emit(evt_tx, WorkerEvent::ContinuousAfState(false));
         }
         if let Some(session) = self.session.session_mut()
             && let Ok(bat) = session.get_prop_desc(DevicePropCode::BATTERY_LEVEL)
@@ -1374,6 +1397,25 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
+fn describe_set_prop_error(
+    code: DevicePropCode,
+    value: &PropValue,
+    err: &camdriver_usb::UsbError,
+) -> String {
+    if matches!(
+        err,
+        camdriver_usb::UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::ACCESS_DENIED))
+    ) && matches!(code, nikon::LIVE_VIEW_AF_FOCUS | nikon::AUTOFOCUS_MODE)
+    {
+        return if matches!(value, PropValue::UInt8(3 | 4)) {
+            "Manual focus mode is controlled by the physical AF/M switch on the camera body or lens (in AF-S, Near/Far buttons still step focus electronically)".to_owned()
+        } else {
+            "Cannot change AF mode while the physical camera body or lens AF/M switch is set to M (0x200F AccessDenied)".to_owned()
+        };
+    }
+    format!("Failed to set {code}: {err}")
+}
+
 /// Formats a byte count compactly for UI display.
 #[must_use]
 pub fn format_bytes(bytes: usize) -> String {
@@ -1494,5 +1536,36 @@ mod tests {
         assert_eq!(format_bytes(24_500), "24.5 KB");
         assert_eq!(format_bytes(14_800_000), "14.8 MB");
         assert_eq!(format_bytes(89_400_000_000), "89.4 GB");
+    }
+
+    #[test]
+    fn describes_nikon_af_access_denied_errors_actionably() {
+        let access_denied =
+            camdriver_usb::UsbError::Ptp(ptp_core::PtpError::DeviceResponse(
+                ptp_core::ResponseCode::ACCESS_DENIED,
+            ));
+
+        let mf_msg = describe_set_prop_error(
+            nikon::LIVE_VIEW_AF_FOCUS,
+            &PropValue::UInt8(4),
+            &access_denied,
+        );
+        assert!(mf_msg.contains("physical AF/M switch"));
+        assert!(mf_msg.contains("Near/Far"));
+
+        let af_msg = describe_set_prop_error(
+            nikon::LIVE_VIEW_AF_FOCUS,
+            &PropValue::UInt8(2),
+            &access_denied,
+        );
+        assert!(af_msg.contains("AF/M switch is set to M"));
+        assert!(af_msg.contains("0x200F"));
+
+        let generic_msg = describe_set_prop_error(
+            DevicePropCode::EXPOSURE_INDEX,
+            &PropValue::UInt16(400),
+            &access_denied,
+        );
+        assert!(generic_msg.starts_with("Failed to set "));
     }
 }

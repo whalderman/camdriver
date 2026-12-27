@@ -13,7 +13,8 @@ use iced::window::Screenshot;
 use iced::{Alignment, ContentFit, Element, Length, Padding, Subscription, Task, window};
 use ptp_core::{
     DataTypeCode, DevicePropCode, DevicePropDesc, LensDriveDirection, LiveViewHeaderInfo,
-    LiveViewSize, PropAccess, PropForm, PropValue, format_prop_value, nikon,
+    LiveViewSize, PropAccess, PropForm, PropValue, format_prop_value, is_prop_value_writable,
+    nikon,
 };
 
 use camdriver_usb::{CameraDescriptor, CameraSelector};
@@ -815,7 +816,7 @@ fn view_top_bar(state: &AppState) -> Element<'_, Message> {
         .placeholder("Select camera")
         .text_size(theme::FONT_SM)
         .padding([6, 10])
-        .width(Length::Fixed(188.0))
+        .width(Length::Fixed(218.0))
         .style(theme::pick_list_style)
         .menu_style(theme::menu_style),
     );
@@ -1227,7 +1228,10 @@ fn view_prop_row<'a>(state: &'a AppState, label: &'static str, code: DevicePropC
             label: format_prop_value(code, &desc.current_value),
         };
         let options = build_prop_options(desc);
-        if desc.access == PropAccess::ReadWrite && !options.is_empty() {
+        if desc.access == PropAccess::ReadWrite
+            && !options.is_empty()
+            && is_prop_value_writable(code, &desc.current_value)
+        {
             theme::arrow_cursor(
                 pick_list(options, Some(current), move |opt| Message::SetProp(code, opt))
                     .text_size(theme::FONT_SM)
@@ -1272,6 +1276,7 @@ fn build_prop_options(desc: &DevicePropDesc) -> Vec<PropOption> {
     match &desc.form {
         PropForm::Enum(items) => items
             .iter()
+            .filter(|val| is_prop_value_writable(desc.code, val))
             .map(|val| PropOption {
                 value: val.clone(),
                 label: format_prop_value(desc.code, val),
@@ -1326,8 +1331,10 @@ fn expand_range_options(
         let Some(value) = value else {
             return Vec::new();
         };
-        let label = format_prop_value(code, &value);
-        out.push(PropOption { value, label });
+        if is_prop_value_writable(code, &value) {
+            let label = format_prop_value(code, &value);
+            out.push(PropOption { value, label });
+        }
         let Some(next) = cur.checked_add(stride) else {
             break;
         };
@@ -1724,5 +1731,60 @@ mod tests {
         };
         assert!((storage_used_fraction(&storage) - 0.75).abs() < 0.001);
         assert_eq!(used_percent_units(0.75), 75);
+    }
+
+    #[test]
+    fn filters_non_writable_mf_fixed_option_and_rolls_back_rejected_prop() {
+        let lv_af_desc = DevicePropDesc {
+            code: nikon::LIVE_VIEW_AF_FOCUS,
+            data_type: DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(0),
+            current_value: PropValue::UInt8(0),
+            form: PropForm::Enum(Box::new([
+                PropValue::UInt8(0),
+                PropValue::UInt8(2),
+                PropValue::UInt8(3),
+                PropValue::UInt8(4),
+            ])),
+        };
+        let labels: Vec<String> = build_prop_options(&lv_af_desc)
+            .into_iter()
+            .map(|o| o.label)
+            .collect();
+        assert_eq!(labels, vec!["AF-S", "AF-F", "MF"]);
+
+        let mut state = AppState::default();
+        state.apply_worker_event(WorkerEvent::Connected(Box::new(demo::demo_snapshot())));
+        let original = state
+            .prop_desc(nikon::LIVE_VIEW_AF_FOCUS)
+            .unwrap()
+            .clone();
+        let attempted = PropOption {
+            value: PropValue::UInt8(4),
+            label: "MF".to_owned(),
+        };
+        assert_eq!(
+            state.reduce(&Message::SetProp(nikon::LIVE_VIEW_AF_FOCUS, attempted)),
+            Some(WorkerCmd::SetProperty {
+                code: nikon::LIVE_VIEW_AF_FOCUS,
+                value: PropValue::UInt8(4),
+            })
+        );
+        assert_eq!(
+            state
+                .prop_desc(nikon::LIVE_VIEW_AF_FOCUS)
+                .unwrap()
+                .current_value,
+            PropValue::UInt8(4)
+        );
+        state.apply_worker_event(WorkerEvent::PropUpdated(original.clone()));
+        assert_eq!(
+            state
+                .prop_desc(nikon::LIVE_VIEW_AF_FOCUS)
+                .unwrap()
+                .current_value,
+            original.current_value
+        );
     }
 }
