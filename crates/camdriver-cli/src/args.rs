@@ -20,7 +20,7 @@ pub enum Command {
     Help(Option<HelpTopic>),
     List,
     Info,
-    Props,
+    Props { all: bool },
     Get { prop: DevicePropCode },
     Set { prop: DevicePropCode, value: String },
     Reset { prop: DevicePropCode },
@@ -31,6 +31,7 @@ pub enum Command {
     Delete { handle: u32 },
     Events(EventsOptions),
     Webcam(WebcamOptions),
+    InstallDesktop,
 }
 
 /// Help topic corresponding to a subcommand.
@@ -49,6 +50,7 @@ pub enum HelpTopic {
     Delete,
     Events,
     Webcam,
+    InstallDesktop,
 }
 
 /// Action for `camdriver focus`.
@@ -153,7 +155,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
         "help" => parse_help_args(rest)?,
         "list" => parse_no_args(rest, HelpTopic::List, Command::List)?,
         "info" => parse_no_args(rest, HelpTopic::Info, Command::Info)?,
-        "props" => parse_no_args(rest, HelpTopic::Props, Command::Props)?,
+        "props" => parse_props_args(rest)?,
         "get" => parse_single_prop_args(rest, HelpTopic::Get, |prop| Command::Get { prop })?,
         "reset" => parse_single_prop_args(rest, HelpTopic::Reset, |prop| Command::Reset { prop })?,
         "set" => parse_set_args(rest)?,
@@ -164,6 +166,9 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
         "delete" => parse_delete_args(rest)?,
         "events" => parse_events_args(rest)?,
         "webcam" => parse_webcam_args(rest)?,
+        "install-desktop" => {
+            parse_no_args(rest, HelpTopic::InstallDesktop, Command::InstallDesktop)?
+        }
         other => {
             return Err(format!(
                 "unknown command '{other}' (run `camdriver --help` for usage)"
@@ -242,6 +247,7 @@ fn help_topic_from_name(name: &str) -> Option<HelpTopic> {
         "delete" => Some(HelpTopic::Delete),
         "events" => Some(HelpTopic::Events),
         "webcam" => Some(HelpTopic::Webcam),
+        "install-desktop" => Some(HelpTopic::InstallDesktop),
         _ => None,
     }
 }
@@ -254,6 +260,21 @@ fn parse_help_args(args: &[String]) -> Result<Command, String> {
             .ok_or_else(|| format!("unknown command '{topic}'")),
         _ => Err("help accepts at most one command name".to_owned()),
     }
+}
+
+fn parse_props_args(args: &[String]) -> Result<Command, String> {
+    let mut all = false;
+    for arg in args {
+        if is_help_flag(arg) {
+            return Ok(Command::Help(Some(HelpTopic::Props)));
+        }
+        if arg == "--all" {
+            all = true;
+        } else {
+            return Err(format!("unknown props option '{arg}'"));
+        }
+    }
+    Ok(Command::Props { all })
 }
 
 fn parse_no_args(args: &[String], topic: HelpTopic, cmd: Command) -> Result<Command, String> {
@@ -560,7 +581,7 @@ Global options:
 Commands:
   list                             List detected USB PTP cameras
   info                             Show camera details, capabilities, battery, and storage
-  props                            List all supported device properties in a table
+  props [--all]                    List supported device properties (--all adds unnamed vendor codes)
   get <prop>                       Inspect a single property and its allowed values
   set <prop> <value>               Validate and write a device property value
   reset <prop>                     Reset a device property to its factory default
@@ -574,13 +595,14 @@ Commands:
   events [--seconds <N>]           Poll and print live camera events
   webcam [--fps <1..=60>] [--size <xga|vga|qvga>] [--frames <N>] [--continuous-af]
                                    Stream Live View to a PipeWire virtual webcam (default: xga)
+  install-desktop                  Install camdriver-gui desktop entry and icon for the current user
 
 Property names accept aliases (iso, shutter, aperture, wb, exp-comp, lv-size, ...)
 or hexadecimal codes (e.g. 0x500F). Handles and storage IDs accept decimal or 0x... hex."
         }
         Some(HelpTopic::List) => "Usage: camdriver [--camera <sel>] list",
         Some(HelpTopic::Info) => "Usage: camdriver [--camera <sel>] info",
-        Some(HelpTopic::Props) => "Usage: camdriver [--camera <sel>] props",
+        Some(HelpTopic::Props) => "Usage: camdriver [--camera <sel>] props [--all]",
         Some(HelpTopic::Get) => {
             "Usage: camdriver [--camera <sel>] get <prop>\nExample: camdriver get iso"
         }
@@ -605,6 +627,7 @@ or hexadecimal codes (e.g. 0x500F). Handles and storage IDs accept decimal or 0x
         Some(HelpTopic::Webcam) => {
             "Usage: camdriver [--camera <sel>] webcam [--fps <1..=60>] [--size <xga|vga|qvga>] [--frames <N>] [--continuous-af]"
         }
+        Some(HelpTopic::InstallDesktop) => "Usage: camdriver install-desktop",
     }
 }
 
@@ -639,7 +662,7 @@ mod tests {
             cli.selector,
             CameraSelector::Serial("1234567".to_owned())
         );
-        assert_eq!(cli.command, Command::Props);
+        assert_eq!(cli.command, Command::Props { all: false });
 
         let cli = parse_args(&s(&["--camera", "#2", "info"])).unwrap();
         assert_eq!(cli.selector, CameraSelector::Index(2));
@@ -867,5 +890,36 @@ mod tests {
         assert!(parse_args(&s(&["webcam", "--size", "4k"])).is_err());
         assert!(parse_args(&s(&["webcam", "--frames", "0"])).is_err());
         assert!(parse_args(&s(&["webcam", "--unknown"])).is_err());
+    }
+
+    #[test]
+    fn parses_props_all_and_install_desktop() {
+        assert_eq!(
+            parse_args(&s(&["props", "--all"])).unwrap().command,
+            Command::Props { all: true }
+        );
+        assert_eq!(
+            parse_args(&s(&["props", "-h"])).unwrap().command,
+            Command::Help(Some(HelpTopic::Props))
+        );
+        assert!(parse_args(&s(&["props", "--bogus"])).is_err());
+
+        assert_eq!(
+            parse_args(&s(&["install-desktop"])).unwrap().command,
+            Command::InstallDesktop
+        );
+        assert_eq!(
+            parse_args(&s(&["install-desktop", "--help"]))
+                .unwrap()
+                .command,
+            Command::Help(Some(HelpTopic::InstallDesktop))
+        );
+        assert_eq!(
+            parse_args(&s(&["help", "install-desktop"]))
+                .unwrap()
+                .command,
+            Command::Help(Some(HelpTopic::InstallDesktop))
+        );
+        assert!(parse_args(&s(&["install-desktop", "extra"])).is_err());
     }
 }

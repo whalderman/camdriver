@@ -225,7 +225,14 @@ impl PropValue {
         }
     }
 
-    fn as_u64(&self) -> Option<u64> {
+    /// Converts an `i64` integer into a `PropValue` matching `data_type`.
+    pub fn from_i64_for_type(data_type: DataTypeCode, value: i64) -> Result<Self, PtpError> {
+        integer_value_from_i64(data_type, value)
+    }
+
+    /// Returns this value as a `u64` if it is a non-negative integer variant that fits.
+    #[must_use]
+    pub fn as_u64(&self) -> Option<u64> {
         match *self {
             Self::UInt8(v) => Some(u64::from(v)),
             Self::UInt16(v) => Some(u64::from(v)),
@@ -241,7 +248,9 @@ impl PropValue {
         }
     }
 
-    fn as_i64(&self) -> Option<i64> {
+    /// Returns this value as an `i64` if it is an integer variant that fits.
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
         match *self {
             Self::Int8(v) => Some(i64::from(v)),
             Self::Int16(v) => Some(i64::from(v)),
@@ -439,6 +448,100 @@ impl DevicePropDesc {
             form,
         })
     }
+
+    /// Coerces and validates a requested property write against this descriptor's
+    /// access mode, wire data type, hardware-switch writability, and form constraint.
+    ///
+    /// For [`PropForm::Range`], integer values are clamped into `min..=max` and
+    /// snapped to the nearest legal `min + k * step` value before converting back
+    /// to `self.data_type`.
+    pub fn coerce_and_validate_write(&self, requested: &PropValue) -> Result<PropValue, PtpError> {
+        if self.access != PropAccess::ReadWrite {
+            return Err(PtpError::InvalidAccessMode(self.access as u8));
+        }
+
+        let coerced = if let Some(int_val) = requested.as_i64() {
+            PropValue::from_i64_for_type(self.data_type, int_val)?
+        } else if requested.data_type() == self.data_type {
+            requested.clone()
+        } else {
+            return Err(PtpError::InvalidPropertyValue {
+                data_type: self.data_type.0,
+                reason: "property value data type does not match descriptor",
+            });
+        };
+
+        if !is_prop_value_writable(self.code, &coerced) {
+            return Err(PtpError::InvalidPropertyValue {
+                data_type: self.data_type.0,
+                reason: "value reflects a physical hardware switch and cannot be set via software",
+            });
+        }
+
+        match &self.form {
+            PropForm::None => Ok(coerced),
+            PropForm::Enum(items) => {
+                if items.contains(&coerced) {
+                    Ok(coerced)
+                } else {
+                    Err(PtpError::InvalidPropertyValue {
+                        data_type: self.data_type.0,
+                        reason: "value is not listed in the property's allowed enum values",
+                    })
+                }
+            }
+            PropForm::Range { min, max, step } => {
+                let (Some(lo), Some(hi), Some(stride), Some(val)) = (
+                    min.as_i64(),
+                    max.as_i64(),
+                    step.as_i64(),
+                    coerced.as_i64(),
+                ) else {
+                    return Err(PtpError::InvalidPropertyValue {
+                        data_type: self.data_type.0,
+                        reason: "range constraint is not an integer",
+                    });
+                };
+                if hi < lo || stride <= 0 {
+                    return Err(PtpError::InvalidPropertyValue {
+                        data_type: self.data_type.0,
+                        reason: "invalid property range descriptor",
+                    });
+                }
+
+                let clamped = val.clamp(lo, hi);
+                let lo_wide = i128::from(lo);
+                let hi_wide = i128::from(hi);
+                let stride_wide = i128::from(stride);
+                let offset = i128::from(clamped) - lo_wide;
+                let rem = offset % stride_wide;
+                let floored = lo_wide + (offset - rem);
+                let snapped_wide = if rem.saturating_mul(2) >= stride_wide {
+                    let rounded_up = floored + stride_wide;
+                    if rounded_up <= hi_wide {
+                        rounded_up
+                    } else {
+                        floored
+                    }
+                } else {
+                    floored
+                };
+                let snapped_i64 =
+                    i64::try_from(snapped_wide).map_err(|_| PtpError::InvalidPropertyValue {
+                        data_type: self.data_type.0,
+                        reason: "snapped range value out of bounds",
+                    })?;
+                let snapped_val = PropValue::from_i64_for_type(self.data_type, snapped_i64)?;
+                if !is_prop_value_writable(self.code, &snapped_val) {
+                    return Err(PtpError::InvalidPropertyValue {
+                        data_type: self.data_type.0,
+                        reason: "value reflects a physical hardware switch and cannot be set via software",
+                    });
+                }
+                Ok(snapped_val)
+            }
+        }
+    }
 }
 
 /// Formats a property value in human-readable camera units when known.
@@ -494,6 +597,21 @@ pub fn format_prop_value(code: DevicePropCode, val: &PropValue) -> String {
                 return format!("{whole}.{tenth} mm");
             }
         }
+        nikon::WB_COLOR_TEMP => {
+            if let Some(v) = val.as_u64() {
+                return format!("{v} K");
+            }
+        }
+        nikon::ACTIVE_PIC_CTRL_ITEM => {
+            if let Some(v) = val.as_u64() {
+                if (101..=109).contains(&v) {
+                    return format!("Option P-{}", v - 100);
+                }
+                if (201..=209).contains(&v) {
+                    return format!("Custom C-{}", v - 200);
+                }
+            }
+        }
         _ => {}
     }
 
@@ -514,7 +632,7 @@ fn format_enum_prop_value(code: DevicePropCode, v: u64) -> Option<&'static str> 
             Some(nikon::LiveViewSize::Xga) => Some("XGA (1024×768)"),
             None => None,
         },
-        nikon::LIVE_VIEW_STATUS => match v {
+        nikon::LIVE_VIEW_STATUS | nikon::ISO_AUTO => match v {
             0 => Some("Off"),
             1 => Some("On"),
             _ => None,
@@ -525,6 +643,7 @@ fn format_enum_prop_value(code: DevicePropCode, v: u64) -> Option<&'static str> 
             2 => Some("Card+SDRAM"),
             _ => None,
         },
+        nikon::ACTIVE_PIC_CTRL_ITEM => nikon_pic_ctrl_item_name(v),
         nikon::LIVE_VIEW_AF_FOCUS => nikon_lv_af_focus_name(v),
         nikon::LIVE_VIEW_AF_AREA => nikon_lv_af_area_name(v),
         nikon::AUTOFOCUS_MODE => nikon_autofocus_mode_name(v),
@@ -668,6 +787,20 @@ const fn nikon_lv_af_focus_name(v: u64) -> Option<&'static str> {
         1 | 2 => Some("AF-F"),
         3 => Some("MF (Fixed)"),
         4 => Some("MF"),
+        _ => None,
+    }
+}
+
+const fn nikon_pic_ctrl_item_name(v: u64) -> Option<&'static str> {
+    match v {
+        1 => Some("Standard"),
+        2 => Some("Neutral"),
+        3 => Some("Vivid"),
+        4 => Some("Monochrome"),
+        5 => Some("Portrait"),
+        6 => Some("Landscape"),
+        7 => Some("Flat"),
+        8 => Some("Auto"),
         _ => None,
     }
 }
@@ -1048,6 +1181,193 @@ mod tests {
             format_prop_value(nikon::LIVE_VIEW_AF_AREA, &PropValue::UInt8(0)),
             "Face-priority"
         );
+    }
+
+    #[test]
+    fn formats_d850_wb_temp_iso_auto_and_pic_ctrl() {
+        assert_eq!(
+            format_prop_value(nikon::ISO_AUTO, &PropValue::UInt8(0)),
+            "Off"
+        );
+        assert_eq!(
+            format_prop_value(nikon::ISO_AUTO, &PropValue::UInt8(1)),
+            "On"
+        );
+        assert_eq!(
+            format_prop_value(nikon::WB_COLOR_TEMP, &PropValue::UInt16(5000)),
+            "5000 K"
+        );
+        for (id, expected) in [
+            (1u16, "Standard"),
+            (2, "Neutral"),
+            (3, "Vivid"),
+            (4, "Monochrome"),
+            (5, "Portrait"),
+            (6, "Landscape"),
+            (7, "Flat"),
+            (8, "Auto"),
+            (103, "Option P-3"),
+            (209, "Custom C-9"),
+        ] {
+            assert_eq!(
+                format_prop_value(nikon::ACTIVE_PIC_CTRL_ITEM, &PropValue::UInt16(id)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn coerces_and_validates_d850_range_writes() {
+        let wb_temp = DevicePropDesc {
+            code: nikon::WB_COLOR_TEMP,
+            data_type: DataTypeCode::UINT16,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt16(5000),
+            current_value: PropValue::UInt16(5000),
+            form: PropForm::Range {
+                min: PropValue::UInt16(2500),
+                max: PropValue::UInt16(10000),
+                step: PropValue::UInt16(10),
+            },
+        };
+        assert_eq!(
+            wb_temp
+                .coerce_and_validate_write(&PropValue::UInt32(5004))
+                .unwrap(),
+            PropValue::UInt16(5000)
+        );
+        assert_eq!(
+            wb_temp
+                .coerce_and_validate_write(&PropValue::UInt16(5005))
+                .unwrap(),
+            PropValue::UInt16(5010)
+        );
+        assert_eq!(
+            wb_temp
+                .coerce_and_validate_write(&PropValue::UInt16(1000))
+                .unwrap(),
+            PropValue::UInt16(2500)
+        );
+        assert_eq!(
+            wb_temp
+                .coerce_and_validate_write(&PropValue::UInt16(15000))
+                .unwrap(),
+            PropValue::UInt16(10000)
+        );
+        assert!(matches!(
+            wb_temp.coerce_and_validate_write(&PropValue::Int16(-10)),
+            Err(PtpError::InvalidPropertyValue { .. })
+        ));
+        assert!(matches!(
+            wb_temp.coerce_and_validate_write(&PropValue::Str("5000".into())),
+            Err(PtpError::InvalidPropertyValue { .. })
+        ));
+
+        let uneven_range = DevicePropDesc {
+            code: DevicePropCode(0x5010),
+            data_type: DataTypeCode::INT16,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::Int16(0),
+            current_value: PropValue::Int16(0),
+            form: PropForm::Range {
+                min: PropValue::Int16(0),
+                max: PropValue::Int16(10),
+                step: PropValue::Int16(4),
+            },
+        };
+        assert_eq!(
+            uneven_range
+                .coerce_and_validate_write(&PropValue::Int16(10))
+                .unwrap(),
+            PropValue::Int16(8)
+        );
+        assert_eq!(
+            PropValue::from_i64_for_type(DataTypeCode::INT16, -333).unwrap(),
+            PropValue::Int16(-333)
+        );
+        assert!(PropValue::from_i64_for_type(DataTypeCode::UINT8, -1).is_err());
+    }
+
+    #[test]
+    fn coerces_and_validates_d850_enum_and_access_writes() {
+        let iso_auto = DevicePropDesc {
+            code: nikon::ISO_AUTO,
+            data_type: DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(0),
+            current_value: PropValue::UInt8(0),
+            form: PropForm::Range {
+                min: PropValue::UInt8(0),
+                max: PropValue::UInt8(1),
+                step: PropValue::UInt8(1),
+            },
+        };
+        assert_eq!(
+            iso_auto
+                .coerce_and_validate_write(&PropValue::UInt16(1))
+                .unwrap(),
+            PropValue::UInt8(1)
+        );
+        assert_eq!(
+            iso_auto
+                .coerce_and_validate_write(&PropValue::UInt8(5))
+                .unwrap(),
+            PropValue::UInt8(1)
+        );
+
+        let mut items: Vec<PropValue> = (1u16..=8).map(PropValue::UInt16).collect();
+        items.extend((201u16..=209).map(PropValue::UInt16));
+        let pic_ctrl = DevicePropDesc {
+            code: nikon::ACTIVE_PIC_CTRL_ITEM,
+            data_type: DataTypeCode::UINT16,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt16(8),
+            current_value: PropValue::UInt16(8),
+            form: PropForm::Enum(items.into_boxed_slice()),
+        };
+        assert_eq!(
+            pic_ctrl
+                .coerce_and_validate_write(&PropValue::UInt8(7))
+                .unwrap(),
+            PropValue::UInt16(7)
+        );
+        assert_eq!(
+            pic_ctrl
+                .coerce_and_validate_write(&PropValue::UInt16(205))
+                .unwrap(),
+            PropValue::UInt16(205)
+        );
+        assert!(matches!(
+            pic_ctrl.coerce_and_validate_write(&PropValue::UInt16(99)),
+            Err(PtpError::InvalidPropertyValue { .. })
+        ));
+
+        let ro = DevicePropDesc {
+            access: PropAccess::ReadOnly,
+            ..iso_auto
+        };
+        assert_eq!(
+            ro.coerce_and_validate_write(&PropValue::UInt8(1)),
+            Err(PtpError::InvalidAccessMode(0))
+        );
+
+        let lv_af = DevicePropDesc {
+            code: nikon::LIVE_VIEW_AF_FOCUS,
+            data_type: DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(0),
+            current_value: PropValue::UInt8(0),
+            form: PropForm::Enum(Box::new([
+                PropValue::UInt8(0),
+                PropValue::UInt8(2),
+                PropValue::UInt8(3),
+                PropValue::UInt8(4),
+            ])),
+        };
+        assert!(matches!(
+            lv_af.coerce_and_validate_write(&PropValue::UInt16(3)),
+            Err(PtpError::InvalidPropertyValue { .. })
+        ));
     }
 
     #[test]

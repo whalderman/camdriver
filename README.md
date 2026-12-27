@@ -19,13 +19,25 @@ The workspace is split into 6 focused crates:
 # Run workspace tests
 cargo test
 
-# Launch the desktop GUI (or add --demo to run without physical hardware)
+# Launch the desktop GUI (add --demo without hardware, or --webcam to auto-publish PipeWire)
 cargo run --release -p camdriver-gui
 cargo run --release -p camdriver-gui -- --demo
+cargo run --release -p camdriver-gui -- --webcam
+
+# Install the desktop launcher entry and icon into $XDG_DATA_HOME (or ~/.local/share)
+cargo run --release -p camdriver-cli -- install-desktop
 
 # List connected USB PTP cameras
 cargo run -p camdriver-cli -- list
 ```
+
+## Desktop GUI (`camdriver-gui`)
+
+`camdriver-gui` provides a live XGA studio monitor with hardware-free `--demo` mode and `--webcam` auto-start for `PipeWire` publishing:
+
+- **Preview & Focus**: Click-to-focus on the viewfinder, double-click or scroll-wheel `1:1` zoom/pan, and a fine/coarse focus jog slider.
+- **Capture & Output**: Silent `Snapshot` saved with clipboard copy, `Freeze` frame hold and `Privacy` standby slate, `Stream Trim` (brightness, contrast, warmth), and automated `Focus Stack` / `Intervalometer` tools.
+- **Keyboard Shortcuts**: `F` (AF), `S` (snapshot), `Z` (toggle zoom), `G` (grid/overlay guide), `P` (privacy slate), `M` (mirror), `[`/`]` or `Left`/`Right` (focus jog), `Esc` (exit zoom / cancel active mode).
 
 ## CLI Reference
 
@@ -58,11 +70,12 @@ camdriver events --seconds 15
 
 ### Properties (`props`, `get`, `set`, `reset`)
 
-Properties accept aliases (`iso`, `shutter`, `aperture`, `wb`, `exp-comp`, `program`, `focus-mode`, `metering`, `flash`, `battery`, `image-size`, `compression`, `still-mode`, `burst`, `lv-af`, `lv-af-area`, `af-mode`, `lv-selector`, `lv-size`, `lv-zoom`, `recording-media`) or hexadecimal codes (`0x500F`, `0xD061`, `0xD1AC`).
+Properties accept aliases (`iso`, `auto-iso`, `shutter`, `aperture`, `wb`, `wb-temp`, `pic-ctrl`, `exp-comp`, `program`, `focus-mode`, `metering`, `flash`, `battery`, `image-size`, `compression`, `still-mode`, `burst`, `lv-af`, `lv-af-area`, `af-mode`, `lv-selector`, `lv-size`, `lv-zoom`, `recording-media`) or hexadecimal codes (`0x500F`, `0xD061`, `0xD1AC`).
 
 ```bash
-# Show formatted table of all supported properties (including known Nikon vendor props)
+# Show formatted table of supported properties (add --all to include unnamed 0x90CA vendor codes)
 camdriver props
+camdriver props --all
 
 # Detailed readout with raw/formatted values and full enum/range choices
 camdriver get iso
@@ -140,4 +153,7 @@ cargo run --release -p camdriver-cli -- webcam --fps 30 --size xga --frames 90
 
 # Enable AF-F (0xD061) plus non-blocking scene-change continuous autofocus watchdog
 cargo run --release -p camdriver-cli -- webcam --continuous-af
+
+# Install camdriver-gui.desktop and camdriver-gui.svg into $XDG_DATA_HOME (or ~/.local/share)
+cargo run --release -p camdriver-cli -- install-desktop
 ```

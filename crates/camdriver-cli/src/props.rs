@@ -10,20 +10,35 @@ use crate::format::{
     validate_prop_value,
 };
 
-/// Lists all supported device properties in an aligned table.
-pub fn cmd_props(selector: &CameraSelector) -> Result<(), Box<dyn std::error::Error>> {
-    let mut session = UsbPtpSession::open(selector)?;
-    let info = session.device_info()?;
-
-    let mut codes: Vec<u16> = info.device_properties_supported.to_vec();
-    if let Ok(vendor_codes) = session.nikon_vendor_prop_codes() {
-        for raw in vendor_codes {
-            if nikon::prop_name(DevicePropCode(raw)).is_some() && !codes.contains(&raw) {
-                codes.push(raw);
-            }
+/// Combines standard device properties with vendor properties, sorting and deduplicating.
+///
+/// When `include_all` is `false`, only named `Nikon` vendor properties are included.
+#[must_use]
+pub fn collect_prop_codes(standard: &[u16], vendor: &[u16], include_all: bool) -> Vec<u16> {
+    let mut codes: Vec<u16> = standard.to_vec();
+    for &raw in vendor {
+        if (include_all || nikon::prop_name(DevicePropCode(raw)).is_some()) && !codes.contains(&raw)
+        {
+            codes.push(raw);
         }
     }
     codes.sort_unstable();
+    codes
+}
+
+/// Lists supported device properties in an aligned table.
+///
+/// When `include_all` is `true`, unnamed vendor property codes returned by `0x90CA`
+/// (`GetVendorPropCodes`) are included alongside standard and named `Nikon` codes.
+pub fn cmd_props(
+    selector: &CameraSelector,
+    include_all: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut session = UsbPtpSession::open(selector)?;
+    let info = session.device_info()?;
+
+    let vendor_codes = session.nikon_vendor_prop_codes().unwrap_or_default();
+    let codes = collect_prop_codes(&info.device_properties_supported, &vendor_codes, include_all);
 
     if codes.is_empty() {
         println!("Camera reported no supported device properties.");
@@ -123,4 +138,42 @@ pub fn cmd_reset(
         desc.current_value
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_prop_codes_filters_unnamed_vendor_codes_unless_all() {
+        let standard = [DevicePropCode::EXPOSURE_INDEX.0, DevicePropCode::BATTERY_LEVEL.0];
+        let unnamed_vendor = 0xD999;
+        let named_vendor = nikon::LIVE_VIEW_IMAGE_SIZE.0;
+        let vendor = [
+            unnamed_vendor,
+            named_vendor,
+            DevicePropCode::EXPOSURE_INDEX.0,
+        ];
+
+        let default_codes = collect_prop_codes(&standard, &vendor, false);
+        assert_eq!(
+            default_codes,
+            vec![
+                DevicePropCode::BATTERY_LEVEL.0,
+                DevicePropCode::EXPOSURE_INDEX.0,
+                named_vendor,
+            ]
+        );
+
+        let all_codes = collect_prop_codes(&standard, &vendor, true);
+        assert_eq!(
+            all_codes,
+            vec![
+                DevicePropCode::BATTERY_LEVEL.0,
+                DevicePropCode::EXPOSURE_INDEX.0,
+                named_vendor,
+                unnamed_vendor,
+            ]
+        );
+    }
 }

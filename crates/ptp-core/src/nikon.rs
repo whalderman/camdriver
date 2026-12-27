@@ -44,6 +44,10 @@ pub const CAPTURE_COMPLETE_REC_IN_SDRAM: EventCode = EventCode(0xC102);
 pub const PREVIEW_IMAGE_ADDED: EventCode = EventCode(0xC104);
 
 // --- Device property codes ---
+/// White balance color temperature in Kelvin (`2500`–`10000`, step `10` on D850).
+pub const WB_COLOR_TEMP: DevicePropCode = DevicePropCode(0xD01E);
+/// Auto ISO sensitivity control (`0` = Off, `1` = On).
+pub const ISO_AUTO: DevicePropCode = DevicePropCode(0xD054);
 /// Live View AF-area mode (`0` = Face-priority, `1` = Wide-area, `2` = Normal-area,
 /// `3` = Subject-tracking, `4` = Pinpoint).
 pub const LIVE_VIEW_AF_AREA: DevicePropCode = DevicePropCode(0xD05D);
@@ -66,6 +70,10 @@ pub const LIVE_VIEW_SELECTOR: DevicePropCode = DevicePropCode(0xD1A6);
 pub const START_MOVIE_REC_PROHIBIT_CONDITION: DevicePropCode = DevicePropCode(0xD1A9);
 /// Live View JPEG size (`1` = QVGA, `2` = VGA, `3` = XGA).
 pub const LIVE_VIEW_IMAGE_SIZE: DevicePropCode = DevicePropCode(0xD1AC);
+/// Nikon application mode (`0` = normal, `1` = PC control).
+pub const APPLICATION_MODE: DevicePropCode = DevicePropCode(0xD1F0);
+/// Active Picture Control item (`1`–`8` presets, `101`–`109` optional, `201`–`209` custom).
+pub const ACTIVE_PIC_CTRL_ITEM: DevicePropCode = DevicePropCode(0xD200);
 
 /// Direction parameter for `DRIVE_LENS` (`0x9204` / `MfDrive`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,12 +139,136 @@ pub struct LiveViewHeaderInfo {
     pub jpeg_height: u16,
     pub frame_width: u16,
     pub frame_height: u16,
+    pub display_width: u16,
+    pub display_height: u16,
+    pub display_center_x: u16,
+    pub display_center_y: u16,
     pub af_width: u16,
     pub af_height: u16,
     pub af_center_x: u16,
     pub af_center_y: u16,
     pub focus_state: u8,
     pub zoom_active: bool,
+}
+
+impl LiveViewHeaderInfo {
+    /// Resolves the active display crop window `(crop_left, crop_top, disp_w, disp_h)`
+    /// in sensor coordinates, falling back to the full sensor frame when display
+    /// dimensions are zero or at least as large as the frame. Returns `None` if the
+    /// sensor frame has zero width or height.
+    const fn active_crop(self) -> Option<(u16, u16, u16, u16)> {
+        if self.frame_width == 0 || self.frame_height == 0 {
+            return None;
+        }
+        let disp_w = if self.display_width == 0 || self.display_width >= self.frame_width {
+            self.frame_width
+        } else {
+            self.display_width
+        };
+        let disp_h = if self.display_height == 0 || self.display_height >= self.frame_height {
+            self.frame_height
+        } else {
+            self.display_height
+        };
+        let max_left = self.frame_width.saturating_sub(disp_w);
+        let max_top = self.frame_height.saturating_sub(disp_h);
+        let raw_left = self.display_center_x.saturating_sub(disp_w / 2);
+        let raw_top = self.display_center_y.saturating_sub(disp_h / 2);
+        let crop_left = if raw_left < max_left {
+            raw_left
+        } else {
+            max_left
+        };
+        let crop_top = if raw_top < max_top { raw_top } else { max_top };
+        Some((crop_left, crop_top, disp_w, disp_h))
+    }
+
+    /// Maps normalized viewfinder coordinates `(u, v)` in `[0.0, 1.0]` into
+    /// sensor pixel coordinates `(x, y)` inside `(0..frame_width, 0..frame_height)`,
+    /// accounting for active Live View zoom crop and optional horizontal mirroring.
+    ///
+    /// Non-finite inputs (`NaN`, `±∞`) are sanitized to `0.5`. Returns `(0, 0)`
+    /// if `frame_width == 0 || frame_height == 0`.
+    #[must_use]
+    pub fn normalized_to_sensor(self, u: f32, v: f32, mirrored: bool) -> (u32, u32) {
+        let Some((crop_left, crop_top, disp_w, disp_h)) = self.active_crop() else {
+            return (0, 0);
+        };
+        let u = if u.is_finite() {
+            u.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let u = if mirrored { 1.0 - u } else { u };
+
+        let max_x = f64::from(self.frame_width.saturating_sub(1));
+        let max_y = f64::from(self.frame_height.saturating_sub(1));
+        let x_f = (f64::from(crop_left) + f64::from(u) * f64::from(disp_w))
+            .round()
+            .clamp(0.0, max_x);
+        let y_f = (f64::from(crop_top) + f64::from(v) * f64::from(disp_h))
+            .round()
+            .clamp(0.0, max_y);
+
+        // Value is finite, non-negative, and clamped to `u16::MAX - 1`.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let coords = (x_f as u32, y_f as u32);
+        coords
+    }
+
+    /// Projects the AF reticle rectangle from sensor coordinates into normalized
+    /// `[0.0, 1.0]` `(left, top, width, height)` coordinates within the active
+    /// Live View crop window, flipping horizontally when `mirrored` is true.
+    ///
+    /// Returns `None` if frame or AF dimensions are zero or if the AF rectangle
+    /// lies completely outside the active crop window.
+    #[must_use]
+    pub fn af_rect_normalized(self, mirrored: bool) -> Option<(f32, f32, f32, f32)> {
+        if self.af_width == 0 || self.af_height == 0 {
+            return None;
+        }
+        let (crop_left, crop_top, disp_w, disp_h) = self.active_crop()?;
+
+        let half_w = f64::from(self.af_width) * 0.5;
+        let half_h = f64::from(self.af_height) * 0.5;
+        let af_left = f64::from(self.af_center_x) - half_w;
+        let af_right = f64::from(self.af_center_x) + half_w;
+        let af_top = f64::from(self.af_center_y) - half_h;
+        let af_bottom = f64::from(self.af_center_y) + half_h;
+
+        let crop_l = f64::from(crop_left);
+        let crop_t = f64::from(crop_top);
+        let crop_w = f64::from(disp_w);
+        let crop_h = f64::from(disp_h);
+        let crop_r = crop_l + crop_w;
+        let crop_b = crop_t + crop_h;
+
+        if af_right <= crop_l || af_left >= crop_r || af_bottom <= crop_t || af_top >= crop_b {
+            return None;
+        }
+
+        let vis_left = af_left.max(crop_l);
+        let vis_right = af_right.min(crop_r);
+        let vis_top = af_top.max(crop_t);
+        let vis_bottom = af_bottom.min(crop_b);
+
+        let mut left = ((vis_left - crop_l) / crop_w).clamp(0.0, 1.0);
+        let top = ((vis_top - crop_t) / crop_h).clamp(0.0, 1.0);
+        let width = ((vis_right - vis_left) / crop_w).clamp(0.0, 1.0);
+        let height = ((vis_bottom - vis_top) / crop_h).clamp(0.0, 1.0);
+
+        if mirrored {
+            left = (1.0 - left - width).clamp(0.0, 1.0);
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        Some((left as f32, top as f32, width as f32, height as f32))
+    }
 }
 
 /// Zero-copy split of a Nikon `GetLiveViewImage` (`0x9203`) Data payload into
@@ -164,8 +296,8 @@ impl LiveViewFrame<'_> {
         let frame_height = cursor.read_u16_be().ok()?;
         let display_width = cursor.read_u16_be().ok()?;
         let display_height = cursor.read_u16_be().ok()?;
-        let _display_center_x = cursor.read_u16_be().ok()?;
-        let _display_center_y = cursor.read_u16_be().ok()?;
+        let display_center_x = cursor.read_u16_be().ok()?;
+        let display_center_y = cursor.read_u16_be().ok()?;
         let af_width = cursor.read_u16_be().ok()?;
         let af_height = cursor.read_u16_be().ok()?;
         let af_center_x = cursor.read_u16_be().ok()?;
@@ -182,6 +314,10 @@ impl LiveViewFrame<'_> {
             jpeg_height,
             frame_width,
             frame_height,
+            display_width,
+            display_height,
+            display_center_x,
+            display_center_y,
             af_width,
             af_height,
             af_center_x,
@@ -249,6 +385,8 @@ pub const fn event_name(code: EventCode) -> Option<&'static str> {
 #[must_use]
 pub const fn prop_name(code: DevicePropCode) -> Option<&'static str> {
     match code.0 {
+        0xD01E => Some("Nikon::WhiteBalanceColorTemperature"),
+        0xD054 => Some("Nikon::IsoAuto"),
         0xD05D => Some("Nikon::LiveViewAfArea"),
         0xD061 => Some("Nikon::LiveViewAfFocus"),
         0xD0A4 => Some("Nikon::MovieRecProhibitCondition"),
@@ -261,8 +399,74 @@ pub const fn prop_name(code: DevicePropCode) -> Option<&'static str> {
         0xD1A6 => Some("Nikon::LiveViewSelector"),
         0xD1A9 => Some("Nikon::StartMovieRecProhibitCondition"),
         0xD1AC => Some("Nikon::LiveViewImageSize"),
+        0xD1F0 => Some("Nikon::ApplicationMode"),
+        0xD200 => Some("Nikon::ActivePicCtrlItem"),
         _ => None,
     }
+}
+
+/// Decodes a Nikon `eNkMAIDLiveViewProhibit` (`0xD1A4`) bitmask into
+/// human-readable reasons why Live View is prohibited.
+///
+/// Guarantees a non-empty list whenever `bits != 0` by falling back to
+/// `"Camera condition prevents operation"` for unknown bitmasks.
+#[must_use]
+pub fn decode_live_view_prohibit(bits: u32) -> Vec<&'static str> {
+    const FLAGS: [(u32, &str); 14] = [
+        (0x0000_0001, "Memory card error or writing data"),
+        (0x0000_0004, "Shooting sequence or buffer flush in progress"),
+        (0x0000_0010, "Camera button or menu operation is active"),
+        (0x0000_0020, "Lens aperture ring error (FEE)"),
+        (0x0000_0040, "Shutter speed is set to Bulb or Time"),
+        (0x0000_0080, "Mirror Up (Mup) release mode is active"),
+        (0x0000_0100, "Battery level is too low"),
+        (0x0000_0200, "TTL flash or metering state conflict"),
+        (0x0000_0400, "Aperture ring is not locked at minimum aperture"),
+        (0x0000_0800, "Non-CPU lens restriction"),
+        (0x0000_1000, "SDRAM image buffer is full or busy"),
+        (0x0000_2000, "Mirror mode conflict"),
+        (0x0000_4000, "Memory card missing, locked, or error"),
+        (0x0000_8000, "Capture is currently in progress"),
+    ];
+    decode_prohibit_flags(bits, &FLAGS)
+}
+
+/// Decodes a Nikon `eNkMAIDMovRecInCardProhibit` (`0xD0A4` / `0xD1A9`) bitmask
+/// into human-readable reasons why movie recording is prohibited.
+///
+/// Guarantees a non-empty list whenever `bits != 0` by falling back to
+/// `"Camera condition prevents operation"` for unknown bitmasks.
+#[must_use]
+pub fn decode_movie_prohibit(bits: u32) -> Vec<&'static str> {
+    const FLAGS: [(u32, &str); 10] = [
+        (0x0000_0001, "No memory card inserted"),
+        (0x0000_0002, "Memory card error"),
+        (0x0000_0004, "Memory card is not formatted"),
+        (0x0000_0008, "Memory card is full"),
+        (0x0000_0080, "Camera is still writing to the memory card"),
+        (0x0000_0100, "Data transfer to PC is in progress"),
+        (0x0000_0200, "Movie data remains in camera buffer"),
+        (0x0000_0400, "Movie recording is already in progress"),
+        (0x0000_0800, "Memory card is write-protected"),
+        (0x0000_1000, "Live View is zoomed in — zoom back out to 1×"),
+    ];
+    decode_prohibit_flags(bits, &FLAGS)
+}
+
+fn decode_prohibit_flags(bits: u32, flags: &[(u32, &'static str)]) -> Vec<&'static str> {
+    if bits == 0 {
+        return Vec::new();
+    }
+    let mut reasons = Vec::new();
+    for &(mask, reason) in flags {
+        if bits & mask != 0 {
+            reasons.push(reason);
+        }
+    }
+    if reasons.is_empty() {
+        reasons.push("Camera condition prevents operation");
+    }
+    reasons
 }
 
 /// Translates known `eNkMAIDMovRecInCardProhibit` (`0xD0A4`) bitmask flags into
@@ -364,6 +568,10 @@ mod tests {
         assert_eq!(info.jpeg_height, 426);
         assert_eq!(info.frame_width, 8256);
         assert_eq!(info.frame_height, 5504);
+        assert_eq!(info.display_width, 4128);
+        assert_eq!(info.display_height, 2752);
+        assert_eq!(info.display_center_x, 4128);
+        assert_eq!(info.display_center_y, 2752);
         assert_eq!(info.af_width, 320);
         assert_eq!(info.af_height, 240);
         assert_eq!(info.af_center_x, 4000);
@@ -447,5 +655,170 @@ mod tests {
         assert!(LiveViewSize::try_from(0).is_err());
         assert_eq!(LensDriveDirection::Closer as u32, 1);
         assert_eq!(LensDriveDirection::Farther as u32, 2);
+    }
+
+    #[test]
+    fn maps_normalized_coordinates_with_zoom_mirror_and_non_finite() {
+        let unzoomed = LiveViewHeaderInfo {
+            jpeg_width: 1024,
+            jpeg_height: 680,
+            frame_width: 8256,
+            frame_height: 5504,
+            display_width: 8256,
+            display_height: 5504,
+            display_center_x: 4128,
+            display_center_y: 2752,
+            af_width: 400,
+            af_height: 300,
+            af_center_x: 4128,
+            af_center_y: 2752,
+            focus_state: 2,
+            zoom_active: false,
+        };
+        assert_eq!(unzoomed.normalized_to_sensor(0.0, 0.0, false), (0, 0));
+        assert_eq!(unzoomed.normalized_to_sensor(1.0, 1.0, false), (8255, 5503));
+        assert_eq!(unzoomed.normalized_to_sensor(0.5, 0.5, false), (4128, 2752));
+        assert_eq!(unzoomed.normalized_to_sensor(0.25, 0.5, true), (6192, 2752));
+        // Non-finite and out-of-range inputs are sanitized safely.
+        assert_eq!(
+            unzoomed.normalized_to_sensor(f32::NAN, f32::INFINITY, false),
+            (4128, 2752)
+        );
+        assert_eq!(
+            unzoomed.normalized_to_sensor(f32::NEG_INFINITY, f32::NAN, true),
+            (4128, 2752)
+        );
+        assert_eq!(unzoomed.normalized_to_sensor(-5.0, 99.0, false), (0, 5503));
+
+        // Zero-width/zero-height frame returns (0, 0) safely.
+        let zero_frame = LiveViewHeaderInfo {
+            frame_width: 0,
+            frame_height: 0,
+            ..unzoomed
+        };
+        assert_eq!(zero_frame.normalized_to_sensor(0.5, 0.5, false), (0, 0));
+        assert_eq!(zero_frame.af_rect_normalized(false), None);
+
+        // Display dimensions of 0 fall back to full frame.
+        let zero_disp = LiveViewHeaderInfo {
+            display_width: 0,
+            display_height: 0,
+            display_center_x: 100,
+            display_center_y: 100,
+            ..unzoomed
+        };
+        assert_eq!(zero_disp.normalized_to_sensor(0.0, 0.0, false), (0, 0));
+        assert_eq!(zero_disp.normalized_to_sensor(1.0, 1.0, false), (8255, 5503));
+
+        // Zoomed window clamped near right/bottom edge: center 8000, width 4128 -> crop_left = 4128.
+        let zoomed_edge = LiveViewHeaderInfo {
+            display_width: 4128,
+            display_height: 2752,
+            display_center_x: 8000,
+            display_center_y: 5400,
+            zoom_active: true,
+            ..unzoomed
+        };
+        assert_eq!(zoomed_edge.normalized_to_sensor(0.0, 0.0, false), (4128, 2752));
+        assert_eq!(zoomed_edge.normalized_to_sensor(1.0, 1.0, false), (8255, 5503));
+        assert_eq!(zoomed_edge.normalized_to_sensor(0.0, 0.0, true), (8255, 2752));
+        assert_eq!(zoomed_edge.normalized_to_sensor(1.0, 0.0, true), (4128, 2752));
+    }
+
+    #[test]
+    fn projects_af_rect_normalized_across_zoom_mirror_and_clipping() {
+        let info = LiveViewHeaderInfo {
+            jpeg_width: 1024,
+            jpeg_height: 680,
+            frame_width: 1000,
+            frame_height: 500,
+            display_width: 1000,
+            display_height: 500,
+            display_center_x: 500,
+            display_center_y: 250,
+            af_width: 200,
+            af_height: 100,
+            af_center_x: 300, // [200..400] -> left 0.2, width 0.2
+            af_center_y: 200, // [150..250] -> top 0.3, height 0.2
+            focus_state: 2,
+            zoom_active: false,
+        };
+        let (l, t, w, h) = info.af_rect_normalized(false).unwrap();
+        assert!((l - 0.2).abs() < 1e-5);
+        assert!((t - 0.3).abs() < 1e-5);
+        assert!((w - 0.2).abs() < 1e-5);
+        assert!((h - 0.2).abs() < 1e-5);
+
+        let (ml, mt, mw, mh) = info.af_rect_normalized(true).unwrap();
+        assert!((ml - 0.6).abs() < 1e-5);
+        assert!((mt - 0.3).abs() < 1e-5);
+        assert!((mw - 0.2).abs() < 1e-5);
+        assert!((mh - 0.2).abs() < 1e-5);
+
+        // Zoomed crop [250..750] x [125..375]: AF [200..400] clips to [250..400] (width 150/500 = 0.3).
+        let zoomed = LiveViewHeaderInfo {
+            display_width: 500,
+            display_height: 250,
+            display_center_x: 500,
+            display_center_y: 250,
+            zoom_active: true,
+            ..info
+        };
+        let (zl, zt, zw, zh) = zoomed.af_rect_normalized(false).unwrap();
+        assert!((zl - 0.0).abs() < 1e-5);
+        assert!((zt - 0.1).abs() < 1e-5);
+        assert!((zw - 0.3).abs() < 1e-5);
+        assert!((zh - 0.4).abs() < 1e-5);
+
+        // Completely outside active crop returns None.
+        let outside = LiveViewHeaderInfo {
+            af_center_x: 50,
+            af_width: 100, // [0..100], completely left of 250
+            ..zoomed
+        };
+        assert_eq!(outside.af_rect_normalized(false), None);
+
+        // Zero AF dimensions return None.
+        let zero_af = LiveViewHeaderInfo {
+            af_width: 0,
+            ..info
+        };
+        assert_eq!(zero_af.af_rect_normalized(false), None);
+    }
+
+    #[test]
+    fn decodes_live_view_and_movie_prohibit_bitmasks() {
+        assert_eq!(decode_live_view_prohibit(0), [] as [&str; 0]);
+        assert_eq!(decode_movie_prohibit(0), [] as [&str; 0]);
+
+        let lv_multi = decode_live_view_prohibit(0x0000_0080 | 0x0000_0100);
+        assert_eq!(lv_multi.len(), 2);
+        assert!(lv_multi[0].contains("Mirror Up"));
+        assert!(lv_multi[1].contains("Battery"));
+
+        let lv_unknown = decode_live_view_prohibit(0x8000_0000);
+        assert_eq!(lv_unknown, vec!["Camera condition prevents operation"]);
+
+        let mov_multi = decode_movie_prohibit(0x0000_0001 | 0x0000_1000);
+        assert_eq!(mov_multi.len(), 2);
+        assert!(mov_multi[0].contains("No memory card"));
+        assert!(mov_multi[1].contains("zoomed in"));
+
+        let mov_unknown = decode_movie_prohibit(0x4000_0000);
+        assert_eq!(mov_unknown, vec!["Camera condition prevents operation"]);
+    }
+
+    #[test]
+    fn names_new_d850_properties() {
+        assert_eq!(
+            prop_name(WB_COLOR_TEMP),
+            Some("Nikon::WhiteBalanceColorTemperature")
+        );
+        assert_eq!(prop_name(ISO_AUTO), Some("Nikon::IsoAuto"));
+        assert_eq!(prop_name(APPLICATION_MODE), Some("Nikon::ApplicationMode"));
+        assert_eq!(
+            prop_name(ACTIVE_PIC_CTRL_ITEM),
+            Some("Nikon::ActivePicCtrlItem")
+        );
     }
 }

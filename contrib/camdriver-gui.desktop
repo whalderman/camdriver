@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Camdriver Studio
+Comment=Tethered Camera Studio & PipeWire Virtual Webcam
+Exec=camdriver-gui
+Icon=camdriver-gui
+Terminal=false
+Categories=AudioVideo;Video;Photography;
+StartupWMClass=camdriver-gui

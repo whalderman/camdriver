@@ -2,10 +2,17 @@
 
 use core::fmt;
 
+pub mod analysis;
 pub mod focus;
+pub mod trim;
+pub use analysis::{
+    LuminanceHistogram, PreviewOverlayConfig, apply_preview_overlays_in_place,
+    flip_rgba_horizontal_in_place, sample_wb_warmth_trim,
+};
 pub use focus::{
     ContinuousAfController, FocusRoi, FrameFocusMetrics, measure_rgba_focus, measure_yuy2_focus,
 };
+pub use trim::{SlateKind, StreamTrim, StreamTrimLut, render_standby_slate_rgba};
 
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
@@ -494,8 +501,14 @@ fn rgb_tuple(px: &[u8]) -> (i32, i32, i32) {
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn clamp_u8(v: i32) -> u8 {
+pub(crate) fn clamp_u8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
+}
+
+/// Full-range BT.601 luma (`0..=255`) from integer RGB components.
+pub(crate) fn luma_bt601_full(r: u8, g: u8, b: u8) -> u8 {
+    let luma = (77 * i32::from(r) + 150 * i32::from(g) + 29 * i32::from(b) + 128) >> 8;
+    clamp_u8(luma)
 }
 
 fn luma_bt601(r: i32, g: i32, b: i32) -> u8 {

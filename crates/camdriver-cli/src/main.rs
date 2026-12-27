@@ -8,6 +8,7 @@ use args::{Command, format_usage, parse_args};
 mod args;
 mod camera;
 mod capture;
+mod desktop;
 mod format;
 mod props;
 mod storage;
@@ -30,7 +31,7 @@ fn main() -> ExitCode {
         }
         Command::List => camera::cmd_list(),
         Command::Info => camera::cmd_info(&cli.selector),
-        Command::Props => props::cmd_props(&cli.selector),
+        Command::Props { all } => props::cmd_props(&cli.selector, all),
         Command::Get { prop } => props::cmd_get(&cli.selector, prop),
         Command::Set { prop, value } => props::cmd_set(&cli.selector, prop, &value),
         Command::Reset { prop } => props::cmd_reset(&cli.selector, prop),
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
         Command::Delete { handle } => storage::cmd_delete(&cli.selector, handle),
         Command::Events(opts) => camera::cmd_events(&cli.selector, opts),
         Command::Webcam(opts) => webcam::cmd_webcam(&cli.selector, opts),
+        Command::InstallDesktop => desktop::cmd_install_desktop(),
     };
 
     match result {

@@ -274,6 +274,9 @@ impl DevicePropCode {
             "aperture" | "f-number" => Some(Self::F_NUMBER),
             "shutter" | "exposure-time" => Some(Self::EXPOSURE_TIME),
             "wb" | "white-balance" => Some(Self::WHITE_BALANCE),
+            "wb-temp" | "kelvin" => Some(nikon::WB_COLOR_TEMP),
+            "auto-iso" => Some(nikon::ISO_AUTO),
+            "pic-ctrl" | "picture-control" => Some(nikon::ACTIVE_PIC_CTRL_ITEM),
             "exp-comp" => Some(Self::EXPOSURE_BIAS_COMPENSATION),
             "program" | "mode" => Some(Self::EXPOSURE_PROGRAM_MODE),
             "focus-mode" => Some(Self::FOCUS_MODE),
@@ -313,6 +316,8 @@ impl DevicePropCode {
             0x5010 => Some("exp-comp"),
             0x5013 => Some("still-mode"),
             0x5018 => Some("burst"),
+            0xD01E => Some("wb-temp"),
+            0xD054 => Some("auto-iso"),
             0xD05D => Some("lv-af-area"),
             0xD061 => Some("lv-af"),
             0xD10B => Some("recording-media"),
@@ -320,6 +325,7 @@ impl DevicePropCode {
             0xD1A3 => Some("lv-zoom"),
             0xD1A6 => Some("lv-selector"),
             0xD1AC => Some("lv-size"),
+            0xD200 => Some("pic-ctrl"),
             _ => None,
         }
     }
@@ -425,6 +431,26 @@ mod tests {
         assert_eq!(
             DevicePropCode::from_alias("recording-media"),
             Some(nikon::RECORDING_MEDIA)
+        );
+        assert_eq!(
+            DevicePropCode::from_alias("wb-temp"),
+            Some(nikon::WB_COLOR_TEMP)
+        );
+        assert_eq!(
+            DevicePropCode::from_alias("kelvin"),
+            Some(nikon::WB_COLOR_TEMP)
+        );
+        assert_eq!(
+            DevicePropCode::from_alias("auto-iso"),
+            Some(nikon::ISO_AUTO)
+        );
+        assert_eq!(
+            DevicePropCode::from_alias("pic-ctrl"),
+            Some(nikon::ACTIVE_PIC_CTRL_ITEM)
+        );
+        assert_eq!(
+            DevicePropCode::from_alias("picture-control"),
+            Some(nikon::ACTIVE_PIC_CTRL_ITEM)
         );
         assert_eq!(
             DevicePropCode::from_alias("0x500F"),
