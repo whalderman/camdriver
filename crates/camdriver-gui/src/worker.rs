@@ -1,14 +1,19 @@
 //! Non-blocking background worker owning USB PTP session, JPEG decode, and `PipeWire` webcam.
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use camdriver_frame::{
-    ContinuousAfController, FocusRoi, FrameDecoder, FrameDimensions, measure_rgba_focus,
+    ContinuousAfController, FocusRoi, FrameDecoder, FrameDimensions, LuminanceHistogram,
+    PreviewOverlayConfig, SlateKind, StreamTrim, StreamTrimLut, apply_preview_overlays_in_place,
+    measure_rgba_focus, render_standby_slate_rgba, sample_wb_warmth_trim,
 };
 use camdriver_pipewire::{VirtualWebcam, VirtualWebcamConfig, VirtualWebcamStats};
 use camdriver_usb::{
@@ -16,12 +21,15 @@ use camdriver_usb::{
     select_af_f_value,
 };
 use ptp_core::{
-    DataTypeCode, DevicePropCode, DevicePropDesc, LensDriveDirection, LiveViewHeaderInfo,
-    LiveViewSize, ObjectFormatCode, PropValue, PtpError, ResponseCode, nikon,
+    DataTypeCode, DevicePropCode, DevicePropDesc, EventCode, LensDriveDirection,
+    LiveViewHeaderInfo, LiveViewSize, ObjectFormatCode, PropValue, PtpError, ResponseCode, nikon,
 };
 
+use crate::png;
+use crate::sequence::{CaptureTarget as SeqCaptureTarget, SequenceAction, SequenceProgress, SequenceRunner, SequenceSpec};
+
 /// Ordered list of exposure, color, and Live View AF properties surfaced in the inspector.
-pub const INSPECTOR_PROPS: [DevicePropCode; 10] = [
+pub const INSPECTOR_PROPS: [DevicePropCode; 17] = [
     DevicePropCode::EXPOSURE_INDEX,
     DevicePropCode::EXPOSURE_TIME,
     DevicePropCode::F_NUMBER,
@@ -32,6 +40,13 @@ pub const INSPECTOR_PROPS: [DevicePropCode; 10] = [
     DevicePropCode::FOCUS_MODE,
     nikon::LIVE_VIEW_AF_FOCUS,
     nikon::LIVE_VIEW_AF_AREA,
+    nikon::ISO_AUTO,
+    nikon::WB_COLOR_TEMP,
+    nikon::ACTIVE_PIC_CTRL_ITEM,
+    nikon::LIVE_VIEW_IMAGE_ZOOM_RATIO,
+    nikon::LIVE_VIEW_PROHIBIT_CONDITION,
+    nikon::LIVE_VIEW_SELECTOR,
+    nikon::START_MOVIE_REC_PROHIBIT_CONDITION,
 ];
 
 const MAX_RECENT_CAPTURES: usize = 24;
@@ -40,7 +55,36 @@ const LV_BUSY_SLEEP: Duration = Duration::from_millis(4);
 const LV_TARGET_INTERVAL: Duration = Duration::from_millis(33);
 const AF_POLL_INTERVAL: Duration = Duration::from_millis(60);
 const AF_TIMEOUT: Duration = Duration::from_secs(5);
+const NIKON_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const FOCUS_JOG_INTERVAL: Duration = Duration::from_millis(90);
+const RECONNECT_INTERVAL: Duration = Duration::from_millis(1500);
+const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(250);
 const CAF_MEASURE_EVERY_FRAMES: u32 = 3;
+
+/// Virtual webcam frame routing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebcamOutputMode {
+    #[default]
+    Live,
+    Frozen,
+    Privacy,
+}
+
+/// Auto-recovery preferences shared between GUI state and worker loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResilienceFlags {
+    pub keep_lv_awake: bool,
+    pub auto_reconnect: bool,
+}
+
+impl Default for ResilienceFlags {
+    fn default() -> Self {
+        Self {
+            keep_lv_awake: true,
+            auto_reconnect: true,
+        }
+    }
+}
 
 /// Severity level for inline dismissible status banners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +174,7 @@ pub struct GuiFramePayload {
     pub height: u32,
     pub fps: f32,
     pub header: Option<LiveViewHeaderInfo>,
+    pub histogram: Option<LuminanceHistogram>,
 }
 
 #[derive(Debug, Default)]
@@ -145,6 +190,7 @@ impl LatestGuiFrame {
         height: u32,
         fps: f32,
         header: Option<LiveViewHeaderInfo>,
+        histogram: Option<LuminanceHistogram>,
     ) {
         if let Ok(mut guard) = self.slot.lock() {
             *guard = Some(GuiFramePayload {
@@ -153,6 +199,7 @@ impl LatestGuiFrame {
                 height,
                 fps,
                 header,
+                histogram,
             });
         }
     }
@@ -169,7 +216,7 @@ impl LatestGuiFrame {
 }
 
 /// Commands dispatched from the GUI thread to the background camera worker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WorkerCmd {
     /// Discover connected cameras, connect to the first, and auto-start Live View.
     Bootstrap,
@@ -180,6 +227,8 @@ pub enum WorkerCmd {
     StopLiveView,
     SetLiveViewSize(LiveViewSize),
     SetWebcamEnabled(bool),
+    SetWebcamOutputMode(WebcamOutputMode),
+    SetAutoStartWebcam(bool),
     SetProperty {
         code: DevicePropCode,
         value: PropValue,
@@ -187,13 +236,33 @@ pub enum WorkerCmd {
     Autofocus,
     CancelAutofocus,
     SetContinuousAf(bool),
+    ClickToFocus {
+        u: f32,
+        v: f32,
+        mirrored: bool,
+        trigger_af: bool,
+    },
+    SetLiveViewZoom(u8),
+    SetFocusJog(f32),
     DriveLens {
         direction: LensDriveDirection,
         step: u16,
     },
+    TakeSnapshot,
     CaptureRam,
     CaptureCard,
     SetMovieRecording(bool),
+    SetStreamTrim(StreamTrim),
+    SampleWbEyedropper {
+        u: f32,
+        v: f32,
+        mirrored: bool,
+    },
+    SetPreviewOverlays(PreviewOverlayConfig),
+    SetGhostFrame(Option<Arc<[u8]>>),
+    SetResilience(ResilienceFlags),
+    StartSequence(SequenceSpec),
+    CancelSequence,
     RefreshStorage,
     DownloadObject {
         handle: u32,
@@ -208,11 +277,13 @@ pub enum WorkerEvent {
     Cameras(Vec<CameraDescriptor>),
     Connected(Box<ConnectedSnapshot>),
     Disconnected,
+    Reconnecting(bool),
     LiveViewState {
         active: bool,
         size: LiveViewSize,
     },
     WebcamStatus(WebcamStatus),
+    WebcamOutputModeChanged(WebcamOutputMode),
     PropUpdated(DevicePropDesc),
     BatteryUpdated(u8),
     AutofocusActive(bool),
@@ -221,9 +292,18 @@ pub enum WorkerEvent {
         storages: Vec<StorageSummary>,
         captures: Vec<CaptureItem>,
     },
+    LocalSaveAdded {
+        path: PathBuf,
+        filename: String,
+        rgba: Arc<[u8]>,
+        width: u32,
+        height: u32,
+    },
     CaptureSaved {
         label: String,
     },
+    TrimUpdated(StreamTrim),
+    SequenceProgress(Option<SequenceProgress>),
     MovieState(bool),
     Notice {
         kind: NoticeKind,
@@ -242,15 +322,30 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
-    /// Spawns the background camera worker thread.
-    pub fn spawn() -> Result<Self, std::io::Error> {
+    /// Spawns the background camera worker thread with initial startup/resilience preferences.
+    pub fn spawn(
+        auto_start_webcam: bool,
+        initial_trim: StreamTrim,
+        initial_overlays: PreviewOverlayConfig,
+        resilience: ResilienceFlags,
+    ) -> Result<Self, std::io::Error> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
         let latest_frame = Arc::new(LatestGuiFrame::default());
         let worker_frame = Arc::clone(&latest_frame);
         let join = thread::Builder::new()
             .name("camdriver-gui-worker".to_owned())
-            .spawn(move || run_worker(&cmd_rx, &evt_tx, &worker_frame))?;
+            .spawn(move || {
+                run_worker(
+                    &cmd_rx,
+                    &evt_tx,
+                    &worker_frame,
+                    auto_start_webcam,
+                    initial_trim,
+                    initial_overlays,
+                    resilience,
+                );
+            })?;
         Ok(Self {
             cmd_tx,
             evt_rx,
@@ -289,6 +384,9 @@ impl Drop for WorkerHandle {
 
 enum SessionState {
     Disconnected,
+    Reconnecting {
+        selector: CameraSelector,
+    },
     Idle {
         session: UsbPtpSession,
         selector: CameraSelector,
@@ -303,14 +401,27 @@ enum SessionState {
 impl SessionState {
     fn session_mut(&mut self) -> Option<&mut UsbPtpSession> {
         match self {
-            Self::Disconnected => None,
+            Self::Disconnected | Self::Reconnecting { .. } => None,
             Self::Idle { session, .. } => Some(session),
             Self::LiveView { lv, .. } => Some(lv.session_mut()),
         }
     }
 
+    fn selector(&self) -> Option<CameraSelector> {
+        match self {
+            Self::Disconnected => None,
+            Self::Reconnecting { selector }
+            | Self::Idle { selector, .. }
+            | Self::LiveView { selector, .. } => Some(selector.clone()),
+        }
+    }
+
     fn is_live_view(&self) -> bool {
         matches!(self, Self::LiveView { .. })
+    }
+
+    fn is_reconnecting(&self) -> bool {
+        matches!(self, Self::Reconnecting { .. })
     }
 }
 
@@ -318,47 +429,97 @@ struct WorkerRuntime<'a> {
     session: SessionState,
     model_display: String,
     desired_lv_size: LiveViewSize,
+    auto_start_webcam: bool,
+    resilience: ResilienceFlags,
     decoder: FrameDecoder,
-    rgba_buf: Vec<u8>,
+    clean_rgba_buf: Vec<u8>,
+    clean_dims: Option<FrameDimensions>,
+    preview_rgba_buf: Vec<u8>,
+    last_header: Option<LiveViewHeaderInfo>,
+    histogram_frame_counter: u32,
+    trim: StreamTrim,
+    trim_lut: StreamTrimLut,
+    preview_overlays: PreviewOverlayConfig,
+    ghost_frame: Option<Arc<[u8]>>,
     webcam: Option<VirtualWebcam>,
     webcam_dims: Option<FrameDimensions>,
+    webcam_mode: WebcamOutputMode,
+    privacy_slate_buf: Vec<u8>,
+    privacy_slate_dims: Option<FrameDimensions>,
+    reconnect_slate_buf: Vec<u8>,
+    reconnect_slate_dims: Option<FrameDimensions>,
     latest_frame: &'a LatestGuiFrame,
+    prop_cache: HashMap<DevicePropCode, DevicePropDesc>,
     fps_window_start: Instant,
     fps_window_frames: u32,
     current_fps: f32,
     last_frame_at: Instant,
     last_webcam_report: Instant,
+    last_event_poll: Instant,
+    last_reconnect_probe: Instant,
     recording: bool,
     af_in_flight: Option<Instant>,
     last_af_poll: Instant,
     continuous_af_enabled: bool,
     continuous_af: ContinuousAfController,
     caf_frame_counter: u32,
+    focus_jog: f32,
+    last_focus_jog_at: Instant,
+    sequence: SequenceRunner,
+    snapshot_seq: u32,
 }
 
 impl<'a> WorkerRuntime<'a> {
-    fn new(latest_frame: &'a LatestGuiFrame) -> Self {
+    fn new(
+        latest_frame: &'a LatestGuiFrame,
+        auto_start_webcam: bool,
+        initial_trim: StreamTrim,
+        initial_overlays: PreviewOverlayConfig,
+        resilience: ResilienceFlags,
+    ) -> Self {
         let now = Instant::now();
         Self {
             session: SessionState::Disconnected,
             model_display: "PTP Camera".to_owned(),
             desired_lv_size: LiveViewSize::Xga,
+            auto_start_webcam,
+            resilience,
             decoder: FrameDecoder::default(),
-            rgba_buf: Vec::new(),
+            clean_rgba_buf: Vec::new(),
+            clean_dims: None,
+            preview_rgba_buf: Vec::new(),
+            last_header: None,
+            histogram_frame_counter: 0,
+            trim: initial_trim,
+            trim_lut: StreamTrimLut::from_trim(initial_trim),
+            preview_overlays: initial_overlays,
+            ghost_frame: None,
             webcam: None,
             webcam_dims: None,
+            webcam_mode: WebcamOutputMode::Live,
+            privacy_slate_buf: Vec::new(),
+            privacy_slate_dims: None,
+            reconnect_slate_buf: Vec::new(),
+            reconnect_slate_dims: None,
             latest_frame,
+            prop_cache: HashMap::new(),
             fps_window_start: now,
             fps_window_frames: 0,
             current_fps: 0.0,
             last_frame_at: now,
             last_webcam_report: now,
+            last_event_poll: now,
+            last_reconnect_probe: now,
             recording: false,
             af_in_flight: None,
             last_af_poll: now,
             continuous_af_enabled: false,
             continuous_af: ContinuousAfController::new(),
             caf_frame_counter: 0,
+            focus_jog: 0.0,
+            last_focus_jog_at: now,
+            sequence: SequenceRunner::new(),
+            snapshot_seq: 0,
         }
     }
 
@@ -417,6 +578,14 @@ impl<'a> WorkerRuntime<'a> {
                 self.set_webcam_enabled(enabled, evt_tx);
                 true
             }
+            WorkerCmd::SetWebcamOutputMode(mode) => {
+                self.set_webcam_output_mode(mode, evt_tx);
+                true
+            }
+            WorkerCmd::SetAutoStartWebcam(enabled) => {
+                self.auto_start_webcam = enabled;
+                true
+            }
             other => {
                 self.handle_device_command(other, evt_tx);
                 true
@@ -450,6 +619,14 @@ impl<'a> WorkerRuntime<'a> {
             WorkerCmd::Autofocus => self.run_autofocus(evt_tx),
             WorkerCmd::CancelAutofocus => self.cancel_autofocus(evt_tx),
             WorkerCmd::SetContinuousAf(enabled) => self.set_continuous_af(enabled, evt_tx),
+            WorkerCmd::ClickToFocus {
+                u,
+                v,
+                mirrored,
+                trigger_af,
+            } => self.click_to_focus(u, v, mirrored, trigger_af, evt_tx),
+            WorkerCmd::SetLiveViewZoom(step) => self.set_live_view_zoom(step, evt_tx),
+            WorkerCmd::SetFocusJog(velocity) => self.set_focus_jog(velocity, evt_tx),
             WorkerCmd::DriveLens { direction, step } => {
                 if let Some(session) = self.session.session_mut()
                     && let Err(err) = session.drive_lens(direction, step)
@@ -461,9 +638,40 @@ impl<'a> WorkerRuntime<'a> {
                     );
                 }
             }
+            WorkerCmd::TakeSnapshot => self.take_snapshot(evt_tx),
             WorkerCmd::CaptureRam => self.capture_ram(evt_tx),
             WorkerCmd::CaptureCard => self.capture_card(evt_tx),
             WorkerCmd::SetMovieRecording(start) => self.set_movie_recording(start, evt_tx),
+            WorkerCmd::SetStreamTrim(trim) => {
+                self.trim = StreamTrim::new(trim.brightness, trim.contrast, trim.warmth);
+                self.trim_lut = StreamTrimLut::from_trim(self.trim);
+            }
+            WorkerCmd::SampleWbEyedropper { u, v, mirrored } => {
+                self.sample_wb_eyedropper(u, v, mirrored, evt_tx);
+            }
+            WorkerCmd::SetPreviewOverlays(cfg) => {
+                self.preview_overlays = cfg;
+            }
+            WorkerCmd::SetGhostFrame(ghost) => {
+                self.ghost_frame = ghost;
+            }
+            WorkerCmd::SetResilience(flags) => {
+                self.resilience = flags;
+            }
+            WorkerCmd::StartSequence(spec) => {
+                self.sequence.start(spec, Instant::now());
+                Self::emit(
+                    evt_tx,
+                    WorkerEvent::SequenceProgress(
+                        self.sequence.is_active().then(|| self.sequence.progress()),
+                    ),
+                );
+            }
+            WorkerCmd::CancelSequence => {
+                self.sequence.cancel();
+                Self::emit(evt_tx, WorkerEvent::SequenceProgress(None));
+                Self::notice(evt_tx, NoticeKind::Info, "Sequence cancelled");
+            }
             WorkerCmd::RefreshStorage => self.refresh_storage(evt_tx),
             WorkerCmd::DownloadObject { handle, filename } => {
                 self.download_object(handle, &filename, evt_tx);
@@ -578,11 +786,28 @@ impl<'a> WorkerRuntime<'a> {
         code: DevicePropCode,
         value: &PropValue,
         evt_tx: &Sender<WorkerEvent>,
-    ) -> Result<(), camdriver_usb::UsbError> {
+    ) -> Result<(), UsbError> {
+        let cached = self.prop_cache.get(&code).cloned();
+        let desc = if let Some(d) = cached {
+            d
+        } else {
+            let fetched = match self.session.session_mut() {
+                Some(session) => session.get_prop_desc(code)?,
+                None => return Err(UsbError::NoCameraFound),
+            };
+            self.prop_cache.insert(code, fetched.clone());
+            fetched
+        };
         match &mut self.session {
-            SessionState::Disconnected => return Err(camdriver_usb::UsbError::NoCameraFound),
-            SessionState::Idle { session, .. } => session.set_prop_value(code, value)?,
-            SessionState::LiveView { lv, .. } => lv.set_live_view_prop(code, value)?,
+            SessionState::Disconnected | SessionState::Reconnecting { .. } => {
+                return Err(UsbError::NoCameraFound);
+            }
+            SessionState::Idle { session, .. } => {
+                let _ = session.set_prop_validated(&desc, value)?;
+            }
+            SessionState::LiveView { lv, .. } => {
+                let _ = lv.set_live_view_prop_validated(&desc, value)?;
+            }
         }
         self.sync_prop_desc(code, evt_tx);
         Ok(())
@@ -592,7 +817,233 @@ impl<'a> WorkerRuntime<'a> {
         if let Some(session) = self.session.session_mut()
             && let Ok(desc) = session.get_prop_desc(code)
         {
+            self.prop_cache.insert(code, desc.clone());
             Self::emit(evt_tx, WorkerEvent::PropUpdated(desc));
+        }
+    }
+
+    fn click_to_focus(
+        &mut self,
+        u: f32,
+        v: f32,
+        mirrored: bool,
+        trigger_af: bool,
+        evt_tx: &Sender<WorkerEvent>,
+    ) {
+        let header = self.last_header.unwrap_or_else(fallback_sensor_header);
+        let (x, y) = header.normalized_to_sensor(u, v, mirrored);
+        let res = match &mut self.session {
+            SessionState::Disconnected | SessionState::Reconnecting { .. } => return,
+            SessionState::Idle { session, .. } => session.click_to_focus(x, y, trigger_af),
+            SessionState::LiveView { lv, .. } => lv.click_to_focus(x, y, trigger_af),
+        };
+        match res {
+            Ok(updated_af_area) => {
+                if let Some(desc) = updated_af_area {
+                    self.prop_cache.insert(desc.code, desc.clone());
+                    Self::emit(evt_tx, WorkerEvent::PropUpdated(desc));
+                }
+                if trigger_af {
+                    let now = Instant::now();
+                    self.af_in_flight = Some(now);
+                    self.last_af_poll = now;
+                    self.continuous_af.on_af_started(now);
+                    Self::emit(evt_tx, WorkerEvent::AutofocusActive(true));
+                }
+            }
+            Err(err) => Self::notice(
+                evt_tx,
+                NoticeKind::Warning,
+                format!("Click-to-focus failed: {err}"),
+            ),
+        }
+    }
+
+    fn set_live_view_zoom(&mut self, step: u8, evt_tx: &Sender<WorkerEvent>) {
+        let res = match &mut self.session {
+            SessionState::Disconnected | SessionState::Reconnecting { .. } => return,
+            SessionState::Idle { session, .. } => session.set_live_view_zoom(step),
+            SessionState::LiveView { lv, .. } => lv.set_live_view_zoom(step),
+        };
+        match res {
+            Ok(desc) => {
+                self.prop_cache.insert(desc.code, desc.clone());
+                Self::emit(evt_tx, WorkerEvent::PropUpdated(desc));
+            }
+            Err(err) => Self::notice(
+                evt_tx,
+                NoticeKind::Warning,
+                format!("Live View zoom failed: {err}"),
+            ),
+        }
+    }
+
+    fn set_focus_jog(&mut self, velocity: f32, evt_tx: &Sender<WorkerEvent>) {
+        if let Some((dir, step)) = focus_jog_step(velocity) {
+            let was_idle = self.focus_jog.abs() < 0.03;
+            self.focus_jog = velocity.clamp(-1.0, 1.0);
+            if was_idle || self.last_focus_jog_at.elapsed() >= FOCUS_JOG_INTERVAL {
+                self.drive_focus_jog(dir, step, evt_tx);
+            }
+        } else {
+            self.focus_jog = 0.0;
+        }
+    }
+
+    fn drive_focus_jog(
+        &mut self,
+        direction: LensDriveDirection,
+        step: u16,
+        evt_tx: &Sender<WorkerEvent>,
+    ) {
+        self.last_focus_jog_at = Instant::now();
+        if let Some(session) = self.session.session_mut()
+            && let Err(err) = session.drive_lens(direction, step)
+        {
+            self.focus_jog = 0.0;
+            Self::notice(
+                evt_tx,
+                NoticeKind::Warning,
+                format!("Focus jog failed: {err}"),
+            );
+        }
+    }
+
+    fn poll_focus_jog_step(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        let Some((dir, step)) = focus_jog_step(self.focus_jog) else {
+            return;
+        };
+        if self.last_focus_jog_at.elapsed() >= FOCUS_JOG_INTERVAL {
+            self.drive_focus_jog(dir, step, evt_tx);
+        }
+    }
+
+    fn take_snapshot(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        let Some(dims) = self.clean_dims else {
+            Self::notice(
+                evt_tx,
+                NoticeKind::Warning,
+                "No Live View frame available to snapshot",
+            );
+            return;
+        };
+        if self.clean_rgba_buf.is_empty() {
+            Self::notice(
+                evt_tx,
+                NoticeKind::Warning,
+                "No Live View frame available to snapshot",
+            );
+            return;
+        }
+        let encoded = match png::encode_rgba_png(dims.width, dims.height, &self.clean_rgba_buf) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                Self::notice(
+                    evt_tx,
+                    NoticeKind::Error,
+                    format!("Snapshot encode failed: {err}"),
+                );
+                return;
+            }
+        };
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.snapshot_seq = self.snapshot_seq.wrapping_add(1);
+        let dir = capture_dir();
+        if let Err(err) = fs::create_dir_all(&dir) {
+            Self::notice(
+                evt_tx,
+                NoticeKind::Error,
+                format!("Snapshot directory failed: {err}"),
+            );
+            return;
+        }
+        let candidate = dir.join(format!("snapshot_{ts}.png"));
+        let path = if candidate.exists() {
+            dir.join(format!("snapshot_{ts}_{}.png", self.snapshot_seq))
+        } else {
+            candidate
+        };
+        let filename = path
+            .file_name()
+            .map_or_else(|| "snapshot.png".to_owned(), |n| n.to_string_lossy().into_owned());
+        if let Err(err) = fs::write(&path, &encoded) {
+            Self::notice(
+                evt_tx,
+                NoticeKind::Error,
+                format!("Snapshot save failed: {err}"),
+            );
+            return;
+        }
+        copy_png_to_clipboard_async(encoded);
+        let rgba_arc: Arc<[u8]> = Arc::from(self.clean_rgba_buf.clone());
+        Self::emit(
+            evt_tx,
+            WorkerEvent::LocalSaveAdded {
+                path: path.clone(),
+                filename,
+                rgba: rgba_arc,
+                width: dims.width,
+                height: dims.height,
+            },
+        );
+        Self::notice(
+            evt_tx,
+            NoticeKind::Success,
+            format!("Snapshot saved to {} (clipboard copy attempted)", path.display()),
+        );
+    }
+
+    fn sample_wb_eyedropper(
+        &mut self,
+        u: f32,
+        v: f32,
+        mirrored: bool,
+        evt_tx: &Sender<WorkerEvent>,
+    ) {
+        let Some(dims) = self.clean_dims else {
+            return;
+        };
+        let sample_u = if mirrored { 1.0 - u } else { u };
+        if let Some(next_warmth) = sample_wb_warmth_trim(
+            &self.clean_rgba_buf,
+            dims.width,
+            dims.height,
+            sample_u,
+            v,
+            self.trim.warmth,
+        ) {
+            self.trim = StreamTrim::new(self.trim.brightness, self.trim.contrast, next_warmth);
+            self.trim_lut = StreamTrimLut::from_trim(self.trim);
+            Self::emit(evt_tx, WorkerEvent::TrimUpdated(self.trim));
+            Self::notice(
+                evt_tx,
+                NoticeKind::Info,
+                format!("WB eyedropper set Warmth trim to {next_warmth:+}"),
+            );
+        } else {
+            Self::notice(
+                evt_tx,
+                NoticeKind::Warning,
+                "Eyedropper area is clipped — click a mid-tone neutral surface",
+            );
+        }
+    }
+
+    fn set_webcam_output_mode(&mut self, mode: WebcamOutputMode, evt_tx: &Sender<WorkerEvent>) {
+        self.webcam_mode = mode;
+        Self::emit(evt_tx, WorkerEvent::WebcamOutputModeChanged(mode));
+        if mode == WebcamOutputMode::Privacy
+            && let (Some(cam), Some(dims)) = (self.webcam.as_ref(), self.webcam_dims)
+        {
+            ensure_slate(
+                &mut self.privacy_slate_buf,
+                &mut self.privacy_slate_dims,
+                dims,
+                SlateKind::PrivacyPaused,
+            );
+            cam.publish_rgba(&self.privacy_slate_buf, dims);
         }
     }
 
@@ -645,8 +1096,10 @@ impl<'a> WorkerRuntime<'a> {
             });
 
         let mut props = Vec::with_capacity(INSPECTOR_PROPS.len());
+        self.prop_cache.clear();
         for code in INSPECTOR_PROPS {
             if let Ok(desc) = session.get_prop_desc(code) {
+                self.prop_cache.insert(code, desc.clone());
                 props.push(desc);
             }
         }
@@ -669,6 +1122,12 @@ impl<'a> WorkerRuntime<'a> {
 
         if auto_start_lv && supports_lv {
             self.start_live_view(self.desired_lv_size, evt_tx);
+            if self.auto_start_webcam && self.session.is_live_view() {
+                let dims = self
+                    .webcam_dims
+                    .unwrap_or_else(|| default_lv_frame_dims(self.desired_lv_size));
+                self.start_webcam(dims, evt_tx);
+            }
         } else {
             Self::notice(
                 evt_tx,
@@ -689,8 +1148,15 @@ impl<'a> WorkerRuntime<'a> {
         self.af_in_flight = None;
         self.continuous_af_enabled = false;
         self.continuous_af.reset();
+        self.focus_jog = 0.0;
+        self.sequence.cancel();
+        self.prop_cache.clear();
+        self.clean_dims = None;
+        self.last_header = None;
         self.latest_frame.clear();
         self.session = SessionState::Disconnected;
+        Self::emit(evt_tx, WorkerEvent::Reconnecting(false));
+        Self::emit(evt_tx, WorkerEvent::SequenceProgress(None));
         Self::emit(evt_tx, WorkerEvent::AutofocusActive(false));
         Self::emit(evt_tx, WorkerEvent::ContinuousAfState(false));
         Self::emit(evt_tx, WorkerEvent::MovieState(false));
@@ -718,7 +1184,7 @@ impl<'a> WorkerRuntime<'a> {
                 self.set_live_view_size(size, evt_tx);
                 return;
             }
-            SessionState::Disconnected => {
+            SessionState::Disconnected | SessionState::Reconnecting { .. } => {
                 Self::notice(evt_tx, NoticeKind::Warning, "Connect a camera first");
                 return;
             }
@@ -927,6 +1393,25 @@ impl<'a> WorkerRuntime<'a> {
                 describe_set_prop_error(code, value, &err),
             );
             return;
+        }
+        if matches!(
+            code,
+            DevicePropCode::EXPOSURE_INDEX
+                | nikon::ISO_AUTO
+                | DevicePropCode::EXPOSURE_PROGRAM_MODE
+                | DevicePropCode::F_NUMBER
+                | DevicePropCode::EXPOSURE_TIME
+                | DevicePropCode::EXPOSURE_BIAS_COMPENSATION
+        ) {
+            for coupled in [
+                DevicePropCode::EXPOSURE_TIME,
+                DevicePropCode::F_NUMBER,
+                DevicePropCode::EXPOSURE_INDEX,
+            ] {
+                if coupled != code {
+                    self.sync_prop_desc(coupled, evt_tx);
+                }
+            }
         }
         if code == nikon::LIVE_VIEW_AF_FOCUS
             && self.continuous_af_enabled
@@ -1137,15 +1622,169 @@ impl<'a> WorkerRuntime<'a> {
         }
         self.caf_frame_counter = 0;
         let roi = roi_from_header(dims, header);
-        let metrics = measure_rgba_focus(&self.rgba_buf, dims, roi);
+        let metrics = measure_rgba_focus(&self.clean_rgba_buf, dims, roi);
         if self.continuous_af.observe_frame(metrics, Instant::now()) {
             self.run_autofocus(evt_tx);
         }
     }
 
+    fn poll_nikon_events_step(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        if self.last_event_poll.elapsed() < NIKON_EVENT_POLL_INTERVAL {
+            return;
+        }
+        self.last_event_poll = Instant::now();
+        let events = match self.session.session_mut() {
+            Some(session) => match session.poll_nikon_events() {
+                Ok(ev) => ev,
+                Err(_) => return,
+            },
+            None => return,
+        };
+        for ev in events {
+            if ev.code == EventCode::DEVICE_PROP_CHANGED
+                && let Some(&raw_code) = ev.params().first()
+                && let Ok(code_u16) = u16::try_from(raw_code)
+            {
+                let code = DevicePropCode(code_u16);
+                if code == DevicePropCode::BATTERY_LEVEL {
+                    if let Some(session) = self.session.session_mut()
+                        && let Ok(bat) = session.get_prop_desc(DevicePropCode::BATTERY_LEVEL)
+                        && let PropValue::UInt8(pct) = bat.current_value
+                    {
+                        Self::emit(evt_tx, WorkerEvent::BatteryUpdated(pct));
+                    }
+                } else if INSPECTOR_PROPS.contains(&code) {
+                    self.sync_prop_desc(code, evt_tx);
+                }
+            }
+        }
+    }
+
+    fn step_sequence(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        if !self.sequence.is_active() {
+            return;
+        }
+        let now = Instant::now();
+        match self.sequence.next_action(now) {
+            SequenceAction::DriveLens { direction, step } => {
+                if let Some(session) = self.session.session_mut() {
+                    if let Err(err) = session.drive_lens(direction, step) {
+                        self.sequence.cancel();
+                        Self::emit(evt_tx, WorkerEvent::SequenceProgress(None));
+                        Self::notice(
+                            evt_tx,
+                            NoticeKind::Error,
+                            format!("Focus stack halted: {err}"),
+                        );
+                        return;
+                    }
+                    self.sequence.on_step_done(now);
+                    self.emit_sequence_progress(evt_tx);
+                }
+            }
+            SequenceAction::Capture { target } => {
+                match target {
+                    SeqCaptureTarget::PcRam => self.capture_ram(evt_tx),
+                    SeqCaptureTarget::Card => self.capture_card(evt_tx),
+                }
+                self.sequence.on_step_done(Instant::now());
+                self.emit_sequence_progress(evt_tx);
+            }
+            SequenceAction::Wait => {}
+            SequenceAction::Completed => {
+                Self::emit(evt_tx, WorkerEvent::SequenceProgress(None));
+            }
+        }
+    }
+
+    fn emit_sequence_progress(&self, evt_tx: &Sender<WorkerEvent>) {
+        if self.sequence.is_active() {
+            Self::emit(
+                evt_tx,
+                WorkerEvent::SequenceProgress(Some(self.sequence.progress())),
+            );
+        } else {
+            Self::emit(evt_tx, WorkerEvent::SequenceProgress(None));
+            Self::notice(evt_tx, NoticeKind::Success, "Capture sequence completed");
+        }
+    }
+
+    fn enter_reconnecting(&mut self, selector: CameraSelector, evt_tx: &Sender<WorkerEvent>) {
+        self.af_in_flight = None;
+        self.focus_jog = 0.0;
+        self.sequence.cancel();
+        self.last_reconnect_probe = Instant::now();
+        self.session = SessionState::Reconnecting { selector };
+        Self::emit(evt_tx, WorkerEvent::AutofocusActive(false));
+        Self::emit(evt_tx, WorkerEvent::SequenceProgress(None));
+        Self::emit(evt_tx, WorkerEvent::Reconnecting(true));
+        self.publish_reconnect_slate();
+        Self::notice(
+            evt_tx,
+            NoticeKind::Warning,
+            "USB connection lost — waiting to reconnect…",
+        );
+    }
+
+    fn publish_reconnect_slate(&mut self) {
+        if let (Some(cam), Some(dims)) = (self.webcam.as_ref(), self.webcam_dims) {
+            ensure_slate(
+                &mut self.reconnect_slate_buf,
+                &mut self.reconnect_slate_dims,
+                dims,
+                SlateKind::Reconnecting,
+            );
+            cam.publish_rgba(&self.reconnect_slate_buf, dims);
+        }
+    }
+
+    fn probe_reconnect_step(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        let SessionState::Reconnecting { selector } = &self.session else {
+            return;
+        };
+        let selector = selector.clone();
+        if self.last_reconnect_probe.elapsed() < RECONNECT_INTERVAL {
+            return;
+        }
+        self.last_reconnect_probe = Instant::now();
+        self.publish_reconnect_slate();
+
+        let Ok(cameras) = camdriver_usb::list_cameras() else {
+            return;
+        };
+        let found = cameras.iter().any(|c| match &selector {
+            CameraSelector::First => true,
+            CameraSelector::Serial(s) => c.serial_number.as_deref() == Some(s.as_str()),
+            CameraSelector::VidPid {
+                vendor_id,
+                product_id,
+            } => c.vendor_id == *vendor_id && c.product_id == *product_id,
+            _ => false,
+        });
+        if !found {
+            return;
+        }
+        Self::emit(evt_tx, WorkerEvent::Cameras(cameras));
+        let keep_webcam = self.webcam.is_some();
+        let prev_auto = self.auto_start_webcam;
+        self.auto_start_webcam = keep_webcam || prev_auto;
+        self.connect(selector, true, evt_tx);
+        self.auto_start_webcam = prev_auto;
+        if !self.session.is_reconnecting() && self.session.session_mut().is_some() {
+            Self::emit(evt_tx, WorkerEvent::Reconnecting(false));
+        }
+    }
+
     fn poll_live_view_step(&mut self, evt_tx: &Sender<WorkerEvent>) {
-        // Non-blocking AF completion poll while Live View keeps streaming.
         self.poll_autofocus_step(evt_tx);
+        self.poll_focus_jog_step(evt_tx);
+        self.poll_nikon_events_step(evt_tx);
+        self.step_sequence(evt_tx);
+
+        let preferred_size = self.desired_lv_size;
+        let keep_awake = self.resilience.keep_lv_awake || self.webcam.is_some();
+        let should_reconnect = self.resilience.auto_reconnect || self.webcam.is_some();
+        let selector = self.session.selector();
 
         let SessionState::LiveView { lv, .. } = &mut self.session else {
             return;
@@ -1158,14 +1797,14 @@ impl<'a> WorkerRuntime<'a> {
                 return;
             }
             Err(err) => {
-                Self::notice(evt_tx, NoticeKind::Error, format!("Live View error: {err}"));
-                self.stop_live_view(evt_tx);
+                self.handle_live_view_error(&err, preferred_size, keep_awake, should_reconnect, selector, evt_tx);
                 return;
             }
         };
 
         let header = frame.parse_d850_header();
-        let dims = match self.decoder.decode_rgba(frame.jpeg, &mut self.rgba_buf) {
+        self.last_header = header;
+        let dims = match self.decoder.decode_rgba(frame.jpeg, &mut self.clean_rgba_buf) {
             Ok(dims) => dims,
             Err(err) => {
                 Self::notice(
@@ -1176,6 +1815,66 @@ impl<'a> WorkerRuntime<'a> {
                 return;
             }
         };
+        self.process_decoded_live_view_frame(dims, header, evt_tx);
+    }
+
+    fn handle_live_view_error(
+        &mut self,
+        err: &UsbError,
+        preferred_size: LiveViewSize,
+        keep_awake: bool,
+        should_reconnect: bool,
+        selector: Option<CameraSelector>,
+        evt_tx: &Sender<WorkerEvent>,
+    ) {
+        if matches!(
+            err,
+            UsbError::Ptp(PtpError::DeviceResponse(nikon::NOT_LIVE_VIEW))
+        ) && keep_awake
+            && let SessionState::LiveView { lv, .. } = &mut self.session
+        {
+            match lv.restart_after_standby(Some(preferred_size)) {
+                Ok(()) => {
+                    Self::notice(
+                        evt_tx,
+                        NoticeKind::Info,
+                        "Live View resumed after standby timeout",
+                    );
+                }
+                Err(restart_err) => {
+                    Self::notice(
+                        evt_tx,
+                        NoticeKind::Error,
+                        format!("Live View standby recovery failed: {restart_err}"),
+                    );
+                    self.stop_live_view(evt_tx);
+                }
+            }
+            return;
+        }
+        if matches!(
+            err,
+            UsbError::Transfer(_) | UsbError::Io(_) | UsbError::NoCameraFound
+        ) && should_reconnect
+            && let Some(sel) = selector
+        {
+            self.enter_reconnecting(sel, evt_tx);
+            return;
+        }
+        Self::notice(evt_tx, NoticeKind::Error, format!("Live View error: {err}"));
+        self.stop_live_view(evt_tx);
+    }
+
+    fn process_decoded_live_view_frame(
+        &mut self,
+        dims: FrameDimensions,
+        header: Option<LiveViewHeaderInfo>,
+        evt_tx: &Sender<WorkerEvent>,
+    ) {
+        self.clean_dims = Some(dims);
+
+        // 1. Apply StreamTrimLut in place (zero-cost no-op at (0, 0, 0)).
+        self.trim_lut.apply_rgba_in_place(&mut self.clean_rgba_buf);
 
         // Reconfigure virtual webcam cleanly if camera JPEG resolution changes.
         if self.webcam.is_some() && self.webcam_dims != Some(dims) {
@@ -1183,8 +1882,21 @@ impl<'a> WorkerRuntime<'a> {
             self.start_webcam(dims, evt_tx);
         }
 
+        // 2. Feed VirtualWebcam using clean (pre-overlay) RGBA or standby slate.
         if let Some(cam) = self.webcam.as_ref() {
-            cam.publish_rgba(&self.rgba_buf, dims);
+            match self.webcam_mode {
+                WebcamOutputMode::Live => cam.publish_rgba(&self.clean_rgba_buf, dims),
+                WebcamOutputMode::Frozen => {}
+                WebcamOutputMode::Privacy => {
+                    ensure_slate(
+                        &mut self.privacy_slate_buf,
+                        &mut self.privacy_slate_dims,
+                        dims,
+                        SlateKind::PrivacyPaused,
+                    );
+                    cam.publish_rgba(&self.privacy_slate_buf, dims);
+                }
+            }
             if self.last_webcam_report.elapsed() >= Duration::from_millis(250) {
                 self.last_webcam_report = Instant::now();
                 Self::emit(
@@ -1200,6 +1912,21 @@ impl<'a> WorkerRuntime<'a> {
         // Continuous AF scene-change watchdog (~100 ms cadence).
         self.maybe_run_continuous_af(dims, header, evt_tx);
 
+        // 3. Histogram (every 2nd frame) + local-only preview overlays.
+        self.histogram_frame_counter = self.histogram_frame_counter.wrapping_add(1);
+        let histogram = (self.histogram_frame_counter % 2 == 1)
+            .then(|| LuminanceHistogram::from_rgba(&self.clean_rgba_buf, dims.width, dims.height));
+
+        self.preview_rgba_buf.resize(self.clean_rgba_buf.len(), 0);
+        self.preview_rgba_buf.copy_from_slice(&self.clean_rgba_buf);
+        apply_preview_overlays_in_place(
+            &mut self.preview_rgba_buf,
+            dims.width,
+            dims.height,
+            self.preview_overlays,
+            self.ghost_frame.as_deref(),
+        );
+
         self.fps_window_frames = self.fps_window_frames.saturating_add(1);
         let elapsed = self.fps_window_start.elapsed();
         if elapsed >= Duration::from_millis(500) {
@@ -1214,11 +1941,12 @@ impl<'a> WorkerRuntime<'a> {
         }
 
         self.latest_frame.publish(
-            self.rgba_buf.clone(),
+            self.preview_rgba_buf.clone(),
             dims.width,
             dims.height,
             self.current_fps,
             header,
+            histogram,
         );
 
         let frame_elapsed = self.last_frame_at.elapsed();
@@ -1247,8 +1975,18 @@ fn run_worker(
     cmd_rx: &Receiver<WorkerCmd>,
     evt_tx: &Sender<WorkerEvent>,
     latest_frame: &LatestGuiFrame,
+    auto_start_webcam: bool,
+    initial_trim: StreamTrim,
+    initial_overlays: PreviewOverlayConfig,
+    resilience: ResilienceFlags,
 ) {
-    let mut rt = WorkerRuntime::new(latest_frame);
+    let mut rt = WorkerRuntime::new(
+        latest_frame,
+        auto_start_webcam,
+        initial_trim,
+        initial_overlays,
+        resilience,
+    );
 
     loop {
         if rt.session.is_live_view() {
@@ -1273,16 +2011,110 @@ fn run_worker(
             }
             rt.poll_live_view_step(evt_tx);
         } else {
-            match cmd_rx.recv() {
+            let wait = idle_wait_timeout(&rt);
+            match cmd_rx.recv_timeout(wait) {
                 Ok(cmd) => {
                     if !rt.handle_command(cmd, evt_tx) {
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if rt.session.is_reconnecting() {
+                rt.probe_reconnect_step(evt_tx);
+            } else if rt.session.session_mut().is_some() {
+                rt.poll_focus_jog_step(evt_tx);
+                rt.poll_nikon_events_step(evt_tx);
+                rt.step_sequence(evt_tx);
             }
         }
     }
+}
+
+fn idle_wait_timeout(rt: &WorkerRuntime<'_>) -> Duration {
+    if rt.focus_jog.abs() >= 0.03 {
+        return FOCUS_JOG_INTERVAL;
+    }
+    if let Some(due) = rt.sequence.next_due() {
+        return due
+            .saturating_duration_since(Instant::now())
+            .min(IDLE_TICK_INTERVAL)
+            .max(Duration::from_millis(10));
+    }
+    if rt.sequence.is_active() {
+        return Duration::from_millis(20);
+    }
+    IDLE_TICK_INTERVAL
+}
+
+const fn fallback_sensor_header() -> LiveViewHeaderInfo {
+    LiveViewHeaderInfo {
+        jpeg_width: 1024,
+        jpeg_height: 680,
+        frame_width: 8256,
+        frame_height: 5504,
+        display_width: 8256,
+        display_height: 5504,
+        display_center_x: 4128,
+        display_center_y: 2752,
+        af_width: 0,
+        af_height: 0,
+        af_center_x: 4128,
+        af_center_y: 2752,
+        focus_state: 0,
+        zoom_active: false,
+    }
+}
+
+/// Maps normalized focus-jog slider velocity (`-1.0..=1.0`) to lens drive direction and quadratic step.
+#[must_use]
+pub fn focus_jog_step(velocity: f32) -> Option<(LensDriveDirection, u16)> {
+    if !velocity.is_finite() || velocity.abs() < 0.03 {
+        return None;
+    }
+    let v = velocity.clamp(-1.0, 1.0);
+    let dir = if v < 0.0 {
+        LensDriveDirection::Closer
+    } else {
+        LensDriveDirection::Farther
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let step = ((v.abs() * v.abs()) * 800.0).round().clamp(12.0, 800.0) as u16;
+    Some((dir, step))
+}
+
+fn ensure_slate(
+    buf: &mut Vec<u8>,
+    cached_dims: &mut Option<FrameDimensions>,
+    dims: FrameDimensions,
+    kind: SlateKind,
+) {
+    if *cached_dims == Some(dims) && !buf.is_empty() {
+        return;
+    }
+    render_standby_slate_rgba(dims.width, dims.height, kind, buf);
+    *cached_dims = Some(dims);
+}
+
+fn copy_png_to_clipboard_async(png_bytes: Vec<u8>) {
+    let _ = thread::Builder::new()
+        .name("camdriver-wl-copy".to_owned())
+        .spawn(move || {
+            let Ok(mut child) = Command::new("wl-copy")
+                .args(["--type", "image/png"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&png_bytes);
+            }
+            let _ = child.wait();
+        });
 }
 
 /// Formats a concise display name such as `"Nikon D850"` from PTP manufacturer/model strings.
@@ -1705,19 +2537,33 @@ mod tests {
     const fn route_command(cmd: &WorkerCmd) -> CommandRoute {
         match cmd {
             WorkerCmd::Bootstrap | WorkerCmd::RefreshCameras => CommandRoute::Discovery,
-            WorkerCmd::Connect(_) | WorkerCmd::Disconnect => CommandRoute::SessionLifecycle,
-            WorkerCmd::StartLiveView(_) | WorkerCmd::StopLiveView | WorkerCmd::SetLiveViewSize(_) => {
-                CommandRoute::LiveViewStream
+            WorkerCmd::Connect(_) | WorkerCmd::Disconnect | WorkerCmd::SetResilience(_) => {
+                CommandRoute::SessionLifecycle
             }
-            WorkerCmd::SetWebcamEnabled(_) => CommandRoute::Webcam,
+            WorkerCmd::StartLiveView(_)
+            | WorkerCmd::StopLiveView
+            | WorkerCmd::SetLiveViewSize(_)
+            | WorkerCmd::SetLiveViewZoom(_)
+            | WorkerCmd::SetPreviewOverlays(_)
+            | WorkerCmd::SetGhostFrame(_)
+            | WorkerCmd::SetStreamTrim(_)
+            | WorkerCmd::SampleWbEyedropper { .. } => CommandRoute::LiveViewStream,
+            WorkerCmd::SetWebcamEnabled(_)
+            | WorkerCmd::SetWebcamOutputMode(_)
+            | WorkerCmd::SetAutoStartWebcam(_) => CommandRoute::Webcam,
             WorkerCmd::SetProperty { .. } => CommandRoute::DeviceProperty,
             WorkerCmd::Autofocus
             | WorkerCmd::CancelAutofocus
             | WorkerCmd::SetContinuousAf(_)
+            | WorkerCmd::ClickToFocus { .. }
+            | WorkerCmd::SetFocusJog(_)
             | WorkerCmd::DriveLens { .. } => CommandRoute::LensControl,
-            WorkerCmd::CaptureRam | WorkerCmd::CaptureCard | WorkerCmd::SetMovieRecording(_) => {
-                CommandRoute::Capture
-            }
+            WorkerCmd::TakeSnapshot
+            | WorkerCmd::CaptureRam
+            | WorkerCmd::CaptureCard
+            | WorkerCmd::SetMovieRecording(_)
+            | WorkerCmd::StartSequence(_)
+            | WorkerCmd::CancelSequence => CommandRoute::Capture,
             WorkerCmd::RefreshStorage | WorkerCmd::DownloadObject { .. } => CommandRoute::Storage,
             WorkerCmd::Shutdown => CommandRoute::Shutdown,
         }
@@ -1771,11 +2617,24 @@ mod tests {
     #[test]
     fn mailbox_keeps_only_latest_frame() {
         let mailbox = LatestGuiFrame::default();
-        mailbox.publish(vec![1; 16], 2, 2, 29.0, None);
-        mailbox.publish(vec![2; 16], 2, 2, 30.0, None);
+        mailbox.publish(vec![1; 16], 2, 2, 29.0, None, None);
+        mailbox.publish(vec![2; 16], 2, 2, 30.0, None, None);
         let got = mailbox.take().unwrap();
         assert!(got.rgba.iter().all(|&b| b == 2));
         assert!(mailbox.take().is_none());
+    }
+
+    #[test]
+    fn focus_jog_step_uses_deadzone_and_quadratic_curve() {
+        assert_eq!(focus_jog_step(0.0), None);
+        assert_eq!(focus_jog_step(0.02), None);
+        assert_eq!(focus_jog_step(-0.02), None);
+        assert_eq!(focus_jog_step(f32::NAN), None);
+        assert_eq!(focus_jog_step(-0.5), Some((LensDriveDirection::Closer, 200)));
+        assert_eq!(focus_jog_step(0.5), Some((LensDriveDirection::Farther, 200)));
+        assert_eq!(focus_jog_step(1.0), Some((LensDriveDirection::Farther, 800)));
+        assert_eq!(focus_jog_step(-1.0), Some((LensDriveDirection::Closer, 800)));
+        assert_eq!(focus_jog_step(0.03), Some((LensDriveDirection::Farther, 12)));
     }
 
     #[test]

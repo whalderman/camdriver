@@ -5,7 +5,7 @@ use iced::advanced::renderer;
 use iced::advanced::widget::{self, Tree};
 use iced::advanced::{Clipboard, Shell, Widget};
 use iced::border::Radius;
-use iced::widget::{button, container, overlay, pick_list, rule, scrollable};
+use iced::widget::{button, container, overlay, pick_list, rule, scrollable, slider};
 use iced::{Background, Border, Color, Element, Event, Length, Rectangle, Size, Theme, mouse};
 
 // --- 4-point layout grid ---
@@ -257,6 +257,37 @@ pub fn chip_style(bg: Color, border: Color) -> impl Fn(&Theme) -> container::Sty
             radius: Radius::from(RADIUS_SM),
         },
         ..container::Style::default()
+    }
+}
+
+/// Returns a studio-toned slider style with uniform `1px` borders, neutral track,
+/// accent active fill, and crisp handle thumb.
+#[must_use]
+pub fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
+    let (handle_bg, handle_border) = match status {
+        slider::Status::Active => (TEXT_PRIMARY, BORDER_STRONG),
+        slider::Status::Hovered => (TEXT_PRIMARY, ACCENT_PRIMARY_BORDER),
+        slider::Status::Dragged => (ACCENT_PRIMARY_BORDER, TEXT_PRIMARY),
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Background::Color(ACCENT_PRIMARY_BORDER),
+                Background::Color(BG_ELEVATED),
+            ),
+            width: 4.0,
+            border: Border {
+                color: BORDER_SUBTLE,
+                width: 1.0,
+                radius: Radius::from(2.0),
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 6.5 },
+            background: Background::Color(handle_bg),
+            border_width: 1.0,
+            border_color: handle_border,
+        },
     }
 }
 

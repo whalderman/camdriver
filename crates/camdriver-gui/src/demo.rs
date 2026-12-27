@@ -1,9 +1,10 @@
 //! Synthetic Nikon `D850` studio viewfinder frame and demo session data (`--demo`).
 
+use camdriver_frame::LuminanceHistogram;
 use camdriver_usb::CameraDescriptor;
 use ptp_core::{
-    DevicePropCode, DevicePropDesc, LiveViewHeaderInfo, LiveViewSize, ObjectFormatCode, PropAccess,
-    PropForm, PropValue,
+    DataTypeCode, DevicePropCode, DevicePropDesc, LiveViewHeaderInfo, LiveViewSize,
+    ObjectFormatCode, PropAccess, PropForm, PropValue, nikon,
 };
 
 use crate::worker::{CaptureItem, ConnectedSnapshot, NoticeKind, StorageSummary, WebcamStatus};
@@ -139,7 +140,20 @@ pub fn demo_notice() -> (NoticeKind, String) {
     )
 }
 
+/// Computes the luminance histogram directly from [`demo_frame_rgba`].
+#[must_use]
+pub fn demo_histogram() -> LuminanceHistogram {
+    let rgba = demo_frame_rgba();
+    LuminanceHistogram::from_rgba(&rgba, DEMO_WIDTH, DEMO_HEIGHT)
+}
+
 fn demo_props() -> Vec<DevicePropDesc> {
+    let mut props = demo_exposure_props();
+    props.extend(demo_live_view_props());
+    props
+}
+
+fn demo_exposure_props() -> Vec<DevicePropDesc> {
     vec![
         enum_u16(
             DevicePropCode::EXPOSURE_INDEX,
@@ -158,7 +172,7 @@ fn demo_props() -> Vec<DevicePropDesc> {
         ),
         DevicePropDesc {
             code: DevicePropCode::EXPOSURE_BIAS_COMPENSATION,
-            data_type: ptp_core::DataTypeCode::INT16,
+            data_type: DataTypeCode::INT16,
             access: PropAccess::ReadWrite,
             default_value: PropValue::Int16(0),
             current_value: PropValue::Int16(0),
@@ -174,7 +188,7 @@ fn demo_props() -> Vec<DevicePropDesc> {
         },
         enum_u16(
             DevicePropCode::EXPOSURE_PROGRAM_MODE,
-            0x0001,
+            0x0003,
             &[0x0001, 0x0003, 0x0004, 0x0002],
         ),
         enum_u16(
@@ -187,14 +201,50 @@ fn demo_props() -> Vec<DevicePropDesc> {
             0x0003,
             &[0x0003, 0x0002, 0x0004, 0x8010],
         ),
+        DevicePropDesc {
+            code: nikon::ISO_AUTO,
+            data_type: DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(0),
+            current_value: PropValue::UInt8(1),
+            form: PropForm::Range {
+                min: PropValue::UInt8(0),
+                max: PropValue::UInt8(1),
+                step: PropValue::UInt8(1),
+            },
+        },
+        DevicePropDesc {
+            code: nikon::WB_COLOR_TEMP,
+            data_type: DataTypeCode::UINT16,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt16(5000),
+            current_value: PropValue::UInt16(5000),
+            form: PropForm::Range {
+                min: PropValue::UInt16(2500),
+                max: PropValue::UInt16(10000),
+                step: PropValue::UInt16(10),
+            },
+        },
+        enum_u16(
+            nikon::ACTIVE_PIC_CTRL_ITEM,
+            8,
+            &[
+                1, 2, 3, 4, 5, 6, 7, 8, 201, 202, 203, 204, 205, 206, 207, 208, 209,
+            ],
+        ),
+    ]
+}
+
+fn demo_live_view_props() -> Vec<DevicePropDesc> {
+    vec![
         enum_u16(
             DevicePropCode::FOCUS_MODE,
             0x8010,
             &[0x8010, 0x8011, 0x8012, 0x0001],
         ),
         DevicePropDesc {
-            code: ptp_core::nikon::LIVE_VIEW_AF_FOCUS,
-            data_type: ptp_core::DataTypeCode::UINT8,
+            code: nikon::LIVE_VIEW_AF_FOCUS,
+            data_type: DataTypeCode::UINT8,
             access: PropAccess::ReadWrite,
             default_value: PropValue::UInt8(0),
             current_value: PropValue::UInt8(2),
@@ -206,8 +256,8 @@ fn demo_props() -> Vec<DevicePropDesc> {
             ])),
         },
         DevicePropDesc {
-            code: ptp_core::nikon::LIVE_VIEW_AF_AREA,
-            data_type: ptp_core::DataTypeCode::UINT8,
+            code: nikon::LIVE_VIEW_AF_AREA,
+            data_type: DataTypeCode::UINT8,
             access: PropAccess::ReadWrite,
             default_value: PropValue::UInt8(2),
             current_value: PropValue::UInt8(0),
@@ -216,6 +266,42 @@ fn demo_props() -> Vec<DevicePropDesc> {
                 max: PropValue::UInt8(4),
                 step: PropValue::UInt8(1),
             },
+        },
+        DevicePropDesc {
+            code: nikon::LIVE_VIEW_IMAGE_ZOOM_RATIO,
+            data_type: DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(0),
+            current_value: PropValue::UInt8(0),
+            form: PropForm::Range {
+                min: PropValue::UInt8(0),
+                max: PropValue::UInt8(7),
+                step: PropValue::UInt8(1),
+            },
+        },
+        DevicePropDesc {
+            code: nikon::LIVE_VIEW_PROHIBIT_CONDITION,
+            data_type: DataTypeCode::UINT32,
+            access: PropAccess::ReadOnly,
+            default_value: PropValue::UInt32(0),
+            current_value: PropValue::UInt32(0),
+            form: PropForm::None,
+        },
+        DevicePropDesc {
+            code: nikon::LIVE_VIEW_SELECTOR,
+            data_type: DataTypeCode::UINT8,
+            access: PropAccess::ReadOnly,
+            default_value: PropValue::UInt8(0),
+            current_value: PropValue::UInt8(0),
+            form: PropForm::Enum(Box::new([PropValue::UInt8(0), PropValue::UInt8(1)])),
+        },
+        DevicePropDesc {
+            code: nikon::START_MOVIE_REC_PROHIBIT_CONDITION,
+            data_type: DataTypeCode::UINT16,
+            access: PropAccess::ReadOnly,
+            default_value: PropValue::UInt16(0),
+            current_value: PropValue::UInt16(0),
+            form: PropForm::None,
         },
     ]
 }
@@ -443,24 +529,6 @@ fn apply_viewfinder_overlays(col: f32, row: f32, mut color: [f32; 3]) -> [f32; 3
         && (row - center_y).abs() <= 18.0;
     if horiz_tick || vert_tick {
         color = blend_rgb(color, [238.0, 242.0, 248.0], 0.34);
-    }
-
-    let half_w = f32::from(DEMO_AF_WIDTH) * 0.5;
-    let half_h = f32::from(DEMO_AF_HEIGHT) * 0.5;
-    let af_left = f32::from(DEMO_AF_CENTER_X) - half_w;
-    let af_right = f32::from(DEMO_AF_CENTER_X) + half_w;
-    let af_top = f32::from(DEMO_AF_CENTER_Y) - half_h;
-    let af_bottom = f32::from(DEMO_AF_CENTER_Y) + half_h;
-    let on_af_h = col >= af_left
-        && col <= af_right
-        && ((row - af_top).abs() < 1.3 || (row - af_bottom).abs() < 1.3);
-    let on_af_v = row >= af_top
-        && row <= af_bottom
-        && ((col - af_left).abs() < 1.3 || (col - af_right).abs() < 1.3);
-    let in_gap_h = (col - f32::from(DEMO_AF_CENTER_X)).abs() < 22.0;
-    let in_gap_v = (row - f32::from(DEMO_AF_CENTER_Y)).abs() < 16.0;
-    if (on_af_h && !in_gap_h) || (on_af_v && !in_gap_v) {
-        color = blend_rgb(color, [82.0, 218.0, 152.0], 0.92);
     }
 
     color

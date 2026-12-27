@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Viewfinder stage geometry, click/double-click debounce state machine, and overlay canvas.
 
 use std::time::{Duration, Instant};
@@ -333,6 +332,26 @@ impl<Message> canvas::Program<Message> for StageOverlayCanvas<'_, Message> {
             return vec![frame.into_geometry()];
         };
 
+        if self.state.zoom_active {
+            let zoom_border = Path::rectangle(
+                Point::new(video_rect.x + 1.0, video_rect.y + 1.0),
+                Size::new(
+                    (video_rect.width - 2.0).max(0.0),
+                    (video_rect.height - 2.0).max(0.0),
+                ),
+            );
+            frame.stroke(
+                &zoom_border,
+                Stroke::default()
+                    .with_color(Color::from_rgba(
+                        theme::ACCENT_PRIMARY_BORDER.r,
+                        theme::ACCENT_PRIMARY_BORDER.g,
+                        theme::ACCENT_PRIMARY_BORDER.b,
+                        0.65,
+                    ))
+                    .with_width(1.0),
+            );
+        }
         if self.state.show_crop_16x9 {
             draw_crop_16x9(&mut frame, video_rect);
         }

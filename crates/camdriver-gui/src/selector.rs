@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Reusable rich visual camera selectors, segmented icon bars, and advisory banners.
 
 use iced::alignment::Vertical;

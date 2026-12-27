@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Crisp vector icon badges rendered via `iced::widget::canvas` and procedural window icon.
 
 use std::f32::consts::{FRAC_PI_3, PI, TAU};

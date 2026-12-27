@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Deterministic sans-I/O runner for Focus Stack and Intervalometer capture sequences.
 
 use std::time::{Duration, Instant};

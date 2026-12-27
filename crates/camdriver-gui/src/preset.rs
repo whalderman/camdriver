@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Zero-dependency TOML parser/serializer and built-in studio presets for `studio.toml`.
 
 use std::env;
@@ -22,6 +21,9 @@ pub struct UiPreferences {
     pub show_peaking: bool,
     pub mirror_horizontal: bool,
     pub ghost_opacity: u8,
+    pub auto_start_webcam: bool,
+    pub keep_lv_awake: bool,
+    pub auto_reconnect: bool,
     pub trim: StreamTrim,
     pub active_preset: Option<String>,
     pub export_dir: Option<String>,
@@ -37,6 +39,9 @@ impl Default for UiPreferences {
             show_peaking: false,
             mirror_horizontal: false,
             ghost_opacity: 0,
+            auto_start_webcam: false,
+            keep_lv_awake: true,
+            auto_reconnect: true,
             trim: StreamTrim::default(),
             active_preset: Some("Webcam Call".to_owned()),
             export_dir: None,
@@ -219,6 +224,21 @@ fn apply_ui_key(
                 ui.ghost_opacity = u8::try_from(n.clamp(0, 255)).unwrap_or(0);
             }
         }
+        "auto_start_webcam" => {
+            if let Some(b) = parse_bool(val) {
+                ui.auto_start_webcam = b;
+            }
+        }
+        "keep_lv_awake" => {
+            if let Some(b) = parse_bool(val) {
+                ui.keep_lv_awake = b;
+            }
+        }
+        "auto_reconnect" => {
+            if let Some(b) = parse_bool(val) {
+                ui.auto_reconnect = b;
+            }
+        }
         "brightness" => {
             if let Some(n) = parse_int(val) {
                 *trim_b = clamp_i8_trim(n);
@@ -317,6 +337,9 @@ pub fn serialize_studio_toml(cfg: &StudioConfig) -> String {
     let _ = writeln!(out, "show_peaking = {}", cfg.ui.show_peaking);
     let _ = writeln!(out, "mirror_horizontal = {}", cfg.ui.mirror_horizontal);
     let _ = writeln!(out, "ghost_opacity = {}", cfg.ui.ghost_opacity);
+    let _ = writeln!(out, "auto_start_webcam = {}", cfg.ui.auto_start_webcam);
+    let _ = writeln!(out, "keep_lv_awake = {}", cfg.ui.keep_lv_awake);
+    let _ = writeln!(out, "auto_reconnect = {}", cfg.ui.auto_reconnect);
     let _ = writeln!(out, "brightness = {}", trim.brightness);
     let _ = writeln!(out, "contrast = {}", trim.contrast);
     let _ = writeln!(out, "warmth = {}", trim.warmth);
