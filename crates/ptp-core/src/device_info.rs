@@ -1,3 +1,4 @@
+use crate::cursor::Cursor;
 use crate::error::PtpError;
 
 /// Decoded ISO 15740 `DeviceInfo` dataset returned by `GetDeviceInfo` (`0x1001`).
@@ -58,126 +59,29 @@ impl DeviceInfo {
     }
 }
 
-/// Bounds-checked little-endian cursor for PTP dataset payloads.
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-}
-
-impl<'a> Cursor<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
-    }
-
-    fn take(&mut self, len: usize) -> Result<&'a [u8], PtpError> {
-        let end = self
-            .offset
-            .checked_add(len)
-            .ok_or(PtpError::UnexpectedEof)?;
-        let slice = self
-            .bytes
-            .get(self.offset..end)
-            .ok_or(PtpError::UnexpectedEof)?;
-        self.offset = end;
-        Ok(slice)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, PtpError> {
-        let b = self.take(1)?;
-        b.first().copied().ok_or(PtpError::UnexpectedEof)
-    }
-
-    fn read_u16(&mut self) -> Result<u16, PtpError> {
-        let b: [u8; 2] = self
-            .take(2)?
-            .try_into()
-            .map_err(|_| PtpError::UnexpectedEof)?;
-        Ok(u16::from_le_bytes(b))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, PtpError> {
-        let b: [u8; 4] = self
-            .take(4)?
-            .try_into()
-            .map_err(|_| PtpError::UnexpectedEof)?;
-        Ok(u32::from_le_bytes(b))
-    }
-
-    /// Reads a PTP array: `u32` element count followed by `count` little-endian `u16` values.
-    fn read_u16_array(&mut self) -> Result<Box<[u16]>, PtpError> {
-        let count = usize::try_from(self.read_u32()?).map_err(|_| PtpError::UnexpectedEof)?;
-        let byte_len = count.checked_mul(2).ok_or(PtpError::UnexpectedEof)?;
-        let raw = self.take(byte_len)?;
-
-        let mut out = Vec::with_capacity(count);
-        for &arr in raw.as_chunks::<2>().0 {
-            out.push(u16::from_le_bytes(arr));
-        }
-        Ok(out.into_boxed_slice())
-    }
-
-    /// Reads a PTP string: `u8` UTF-16 code-unit count (including trailing NUL),
-    /// followed by that many little-endian `u16` code units.
-    fn read_ptp_string(&mut self) -> Result<String, PtpError> {
-        let num_chars = usize::from(self.read_u8()?);
-        if num_chars == 0 {
-            return Ok(String::new());
-        }
-        let byte_len = num_chars.checked_mul(2).ok_or(PtpError::UnexpectedEof)?;
-        let raw = self.take(byte_len)?;
-
-        let mut units = Vec::with_capacity(num_chars);
-        for &arr in raw.as_chunks::<2>().0 {
-            units.push(u16::from_le_bytes(arr));
-        }
-        if units.last() == Some(&0) {
-            units.pop();
-        }
-        String::from_utf16(&units).map_err(|_| PtpError::InvalidUtf16)
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    fn push_ptp_string(out: &mut Vec<u8>, s: &str) {
-        if s.is_empty() {
-            out.push(0);
-            return;
-        }
-        let units: Vec<u16> = s.encode_utf16().chain(core::iter::once(0)).collect();
-        out.push(u8::try_from(units.len()).unwrap());
-        for u in units {
-            out.extend_from_slice(&u.to_le_bytes());
-        }
-    }
-
-    fn push_u16_array(out: &mut Vec<u8>, items: &[u16]) {
-        out.extend_from_slice(&u32::try_from(items.len()).unwrap().to_le_bytes());
-        for &item in items {
-            out.extend_from_slice(&item.to_le_bytes());
-        }
-    }
+    use crate::cursor::{encode_ptp_string, encode_u16, encode_u16_array, encode_u32};
 
     #[test]
     fn parses_device_info_dataset() {
         let mut raw = Vec::new();
-        raw.extend_from_slice(&100u16.to_le_bytes()); // standard_version 1.00
-        raw.extend_from_slice(&0x0000_000Au32.to_le_bytes()); // vendor_extension_id (Nikon)
-        raw.extend_from_slice(&100u16.to_le_bytes()); // vendor_extension_version
-        push_ptp_string(&mut raw, "Nikon PTP Extensions");
-        raw.extend_from_slice(&0u16.to_le_bytes()); // functional_mode
-        push_u16_array(&mut raw, &[0x1001, 0x1002, 0x9201, 0x9203]);
-        push_u16_array(&mut raw, &[0x4002, 0x4006]);
-        push_u16_array(&mut raw, &[0x5001, 0x500F]);
-        push_u16_array(&mut raw, &[0x3801]);
-        push_u16_array(&mut raw, &[0x3801, 0x3000]);
-        push_ptp_string(&mut raw, "Nikon Corporation");
-        push_ptp_string(&mut raw, "D850");
-        push_ptp_string(&mut raw, "V1.31");
-        push_ptp_string(&mut raw, "1234567");
+        encode_u16(100, &mut raw); // standard_version 1.00
+        encode_u32(0x0000_000A, &mut raw); // vendor_extension_id (Nikon)
+        encode_u16(100, &mut raw); // vendor_extension_version
+        encode_ptp_string("Nikon PTP Extensions", &mut raw).unwrap();
+        encode_u16(0, &mut raw); // functional_mode
+        encode_u16_array(&[0x1001, 0x1002, 0x9201, 0x9203], &mut raw).unwrap();
+        encode_u16_array(&[0x4002, 0x4006], &mut raw).unwrap();
+        encode_u16_array(&[0x5001, 0x500F], &mut raw).unwrap();
+        encode_u16_array(&[0x3801], &mut raw).unwrap();
+        encode_u16_array(&[0x3801, 0x3000], &mut raw).unwrap();
+        encode_ptp_string("Nikon Corporation", &mut raw).unwrap();
+        encode_ptp_string("D850", &mut raw).unwrap();
+        encode_ptp_string("V1.31", &mut raw).unwrap();
+        encode_ptp_string("1234567", &mut raw).unwrap();
 
         let info = DeviceInfo::parse(&raw).unwrap();
         assert_eq!(info.standard_version, 100);

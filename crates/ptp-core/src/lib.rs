@@ -3,11 +3,24 @@
 
 pub mod codes;
 pub mod container;
+pub(crate) mod cursor;
 pub mod device_info;
 pub mod error;
+pub mod event;
 pub mod nikon;
+pub mod prop;
+pub mod storage;
 
-pub use codes::{ContainerType, OperationCode, ResponseCode};
-pub use container::{ContainerHeader, HEADER_LEN, ResponseContainer, encode_command};
+pub use codes::{
+    ContainerType, DevicePropCode, EventCode, ObjectFormatCode, OperationCode, ResponseCode,
+};
+pub use container::{
+    ContainerHeader, EventContainer, HEADER_LEN, MAX_EVENT_PARAMS, MAX_PARAMS, ResponseContainer,
+    encode_command, encode_data,
+};
 pub use device_info::DeviceInfo;
 pub use error::PtpError;
+pub use event::EventRecord;
+pub use nikon::{LensDriveDirection, LiveViewFrame, LiveViewHeaderInfo, LiveViewSize};
+pub use prop::{DataTypeCode, DevicePropDesc, PropAccess, PropForm, PropValue, format_prop_value};
+pub use storage::{ObjectInfo, StorageInfo, parse_u32_array};
