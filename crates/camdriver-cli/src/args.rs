@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use camdriver_usb::CameraSelector;
+use camdriver_v4l2::V4l2OutputSize;
 use ptp_core::{DevicePropCode, LiveViewSize};
 
 const MAX_LENS_DRIVE_STEP: u16 = 32_767;
@@ -31,7 +32,9 @@ pub enum Command {
     Delete { handle: u32 },
     Events(EventsOptions),
     Webcam(WebcamOptions),
+    Daemon(DaemonOptions),
     InstallDesktop,
+    InstallService,
 }
 
 /// Help topic corresponding to a subcommand.
@@ -50,7 +53,9 @@ pub enum HelpTopic {
     Delete,
     Events,
     Webcam,
+    Daemon,
     InstallDesktop,
+    InstallService,
 }
 
 /// Action for `camdriver focus`.
@@ -118,6 +123,24 @@ impl Default for WebcamOptions {
     }
 }
 
+/// Parsed options for `camdriver daemon`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonOptions {
+    pub device: Option<PathBuf>,
+    pub v4l2_size: V4l2OutputSize,
+    pub continuous_af: bool,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            device: None,
+            v4l2_size: V4l2OutputSize::Hd720p,
+            continuous_af: true,
+        }
+    }
+}
+
 /// Parses command-line arguments (excluding `argv[0]`).
 pub fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut selector = CameraSelector::First;
@@ -166,8 +189,12 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
         "delete" => parse_delete_args(rest)?,
         "events" => parse_events_args(rest)?,
         "webcam" => parse_webcam_args(rest)?,
+        "daemon" => parse_daemon_args(rest)?,
         "install-desktop" => {
             parse_no_args(rest, HelpTopic::InstallDesktop, Command::InstallDesktop)?
+        }
+        "install-service" => {
+            parse_no_args(rest, HelpTopic::InstallService, Command::InstallService)?
         }
         other => {
             return Err(format!(
@@ -247,7 +274,9 @@ fn help_topic_from_name(name: &str) -> Option<HelpTopic> {
         "delete" => Some(HelpTopic::Delete),
         "events" => Some(HelpTopic::Events),
         "webcam" => Some(HelpTopic::Webcam),
+        "daemon" => Some(HelpTopic::Daemon),
         "install-desktop" => Some(HelpTopic::InstallDesktop),
+        "install-service" => Some(HelpTopic::InstallService),
         _ => None,
     }
 }
@@ -567,6 +596,30 @@ fn parse_webcam_args(args: &[String]) -> Result<Command, String> {
     Ok(Command::Webcam(opts))
 }
 
+fn parse_daemon_args(args: &[String]) -> Result<Command, String> {
+    let mut opts = DaemonOptions::default();
+    let mut iter = args.iter();
+
+    while let Some(arg) = iter.next() {
+        if is_help_flag(arg) {
+            return Ok(Command::Help(Some(HelpTopic::Daemon)));
+        }
+        if let Some(raw) = take_flag_value("--device", arg, &mut iter)? {
+            opts.device = Some(PathBuf::from(raw));
+        } else if let Some(raw) = take_flag_value("--v4l2-size", arg, &mut iter)? {
+            opts.v4l2_size = V4l2OutputSize::parse_str(raw).ok_or_else(|| {
+                format!("invalid --v4l2-size value '{raw}' (expected 720p or native)")
+            })?;
+        } else if arg == "--no-continuous-af" {
+            opts.continuous_af = false;
+        } else {
+            return Err(format!("unknown daemon option '{arg}'"));
+        }
+    }
+
+    Ok(Command::Daemon(opts))
+}
+
 /// Writes help text for either the full CLI or a specific subcommand to `out`.
 pub fn format_usage(topic: Option<HelpTopic>) -> &'static str {
     match topic {
@@ -595,7 +648,10 @@ Commands:
   events [--seconds <N>]           Poll and print live camera events
   webcam [--fps <1..=60>] [--size <xga|vga|qvga>] [--frames <N>] [--continuous-af]
                                    Stream Live View to a PipeWire virtual webcam (default: xga)
+  daemon [--device <path>] [--v4l2-size <720p|native>] [--no-continuous-af]
+                                   Run on-demand V4L2 loopback webcam daemon (/dev/video0)
   install-desktop                  Install camdriver-gui desktop entry and icon for the current user
+  install-service                  Install binaries and systemd user unit for camdriver daemon
 
 Property names accept aliases (iso, shutter, aperture, wb, exp-comp, lv-size, ...)
 or hexadecimal codes (e.g. 0x500F). Handles and storage IDs accept decimal or 0x... hex."
@@ -627,7 +683,11 @@ or hexadecimal codes (e.g. 0x500F). Handles and storage IDs accept decimal or 0x
         Some(HelpTopic::Webcam) => {
             "Usage: camdriver [--camera <sel>] webcam [--fps <1..=60>] [--size <xga|vga|qvga>] [--frames <N>] [--continuous-af]"
         }
+        Some(HelpTopic::Daemon) => {
+            "Usage: camdriver [--camera <sel>] daemon [--device <path>] [--v4l2-size <720p|native>] [--no-continuous-af]"
+        }
         Some(HelpTopic::InstallDesktop) => "Usage: camdriver install-desktop",
+        Some(HelpTopic::InstallService) => "Usage: camdriver install-service",
     }
 }
 
@@ -921,5 +981,58 @@ mod tests {
             Command::Help(Some(HelpTopic::InstallDesktop))
         );
         assert!(parse_args(&s(&["install-desktop", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parses_daemon_and_install_service_commands() {
+        assert_eq!(
+            parse_args(&s(&["daemon"])).unwrap().command,
+            Command::Daemon(DaemonOptions {
+                device: None,
+                v4l2_size: V4l2OutputSize::Hd720p,
+                continuous_af: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&[
+                "daemon",
+                "--device",
+                "/dev/video2",
+                "--v4l2-size",
+                "native",
+                "--no-continuous-af",
+            ]))
+            .unwrap()
+            .command,
+            Command::Daemon(DaemonOptions {
+                device: Some(PathBuf::from("/dev/video2")),
+                v4l2_size: V4l2OutputSize::NativeXga,
+                continuous_af: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["daemon", "--v4l2-size=720p"]))
+                .unwrap()
+                .command,
+            Command::Daemon(DaemonOptions::default())
+        );
+        assert_eq!(
+            parse_args(&s(&["daemon", "--help"])).unwrap().command,
+            Command::Help(Some(HelpTopic::Daemon))
+        );
+        assert!(parse_args(&s(&["daemon", "--v4l2-size", "4k"])).is_err());
+        assert!(parse_args(&s(&["daemon", "--unknown"])).is_err());
+
+        assert_eq!(
+            parse_args(&s(&["install-service"])).unwrap().command,
+            Command::InstallService
+        );
+        assert_eq!(
+            parse_args(&s(&["help", "install-service"]))
+                .unwrap()
+                .command,
+            Command::Help(Some(HelpTopic::InstallService))
+        );
+        assert!(parse_args(&s(&["install-service", "extra"])).is_err());
     }
 }

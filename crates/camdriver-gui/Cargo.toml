@@ -13,6 +13,7 @@ path = "src/main.rs"
 camdriver-frame = { path = "../camdriver-frame" }
 camdriver-pipewire = { path = "../camdriver-pipewire" }
 camdriver-usb = { path = "../camdriver-usb" }
+camdriver-v4l2 = { path = "../camdriver-v4l2" }
 iced = { version = "0.14", features = ["image", "advanced", "canvas", "svg"] }
 ptp-core = { path = "../ptp-core" }
 

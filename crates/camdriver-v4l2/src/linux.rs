@@ -190,8 +190,8 @@ impl V4l2LoopbackSink {
 
     /// Returns the most recently dequeued raw `client_usage.count` value, if any.
     ///
-    /// Note: verify exact `count == 0` vs `count == 1` semantics against the installed
-    /// `v4l2loopback` kernel module version during live testing.
+    /// Verified live against `v4l2loopback` `0.15.4` (`V4L2_EVENT_PRI_CLIENT_USAGE = 0x10E0_0001`):
+    /// `0` means idle (no active capture consumer) and `1` means an active capture consumer is open.
     #[must_use]
     pub const fn raw_client_usage_count(&self) -> Option<u32> {
         self.last_client_usage_count
@@ -200,9 +200,8 @@ impl V4l2LoopbackSink {
     /// Drains queued `V4L2_EVENT_PRI_CLIENT_USAGE` events without blocking.
     ///
     /// Returns the latest raw `client_usage.count` value dequeued, or `None` if no events were
-    /// pending. Verify `count` semantics against the target `v4l2loopback` module version:
-    /// older modules report active consumer count (`> 0` = in use), while `v4l2loopback` 0.15+
-    /// sends `!has_capture_token(...)` in some paths.
+    /// pending. Verified live against `v4l2loopback` `0.15.4` (`0x10E0_0001`): `count == 0` when
+    /// idle and `count == 1` when an active capture consumer is attached.
     pub fn drain_usage_events(&mut self) -> Option<u32> {
         let fd = self.raw_fd();
         let mut latest = None;

@@ -4,14 +4,15 @@ Cross-platform user-space PTP (ISO 15740) camera driver, CLI, desktop GUI, and `
 
 ## Architecture
 
-The workspace is split into 6 focused crates:
+The workspace is split into 7 focused crates:
 
 - **`crates/ptp-core`** — Pure, sans-I/O PTP container framing, standard codes, dataset parsers (`DeviceInfo`, `DevicePropDesc`, `StorageInfo`, `ObjectInfo`, `EventRecord`), property value encoding/formatting, and isolated vendor extensions (`nikon`, including `GetLiveViewImage` `0x9203` frame and header telemetry parsing). Zero OS or USB dependencies.
 - **`crates/camdriver-usb`** — Cross-platform USB Still Image Class (`0x06/0x01/0x01`) transport and PTP session runner built on `nusb`, with reusable DMA bulk buffers, multi-camera selection (`CameraSelector`), property/storage/object transactions, tethered capture, focus controls, event polling, and an RAII `NikonLiveView` controller (`0x9201` StartLiveView, `0x90C8` DeviceReady, `0x9203` GetLiveViewImage, `0x9202` EndLiveView on drop).
-- **`crates/camdriver-frame`** — SIMD-accelerated `zune-jpeg` decoder and raw video pixel converter supporting `YUY2`, `NV12`, `BGRx`, `RGB`, and `RGBA` with reusable scratch buffers for zero-churn streaming.
+- **`crates/camdriver-frame`** — SIMD-accelerated `zune-jpeg` decoder, aspect-preserving center-crop + bilinear RGBA scaler, and raw video pixel converter supporting `YUY2`, `NV12`, `I420`, `BGRx`, `RGB`, and `RGBA` with reusable scratch buffers for zero-churn streaming.
 - **`crates/camdriver-pipewire`** — Cross-platform `PipeWire` virtual webcam publisher (`Video/Source`, `media.role=Camera`) running on a dedicated `MainLoop` thread with an `O(1)` buffer-swap mailbox (and a clean non-Linux stub).
-- **`crates/camdriver-cli`** — Command-line tool (`camdriver`) for camera discovery, diagnostics, property inspection/editing, focus driving, tethered capture, storage management, live event monitoring, and XGA `PipeWire` virtual webcam streaming.
-- **`crates/camdriver-gui`** — Desktop GUI application providing auto-started XGA live preview (GPU pre-allocated double-buffered textures), interactive camera controls, Continuous AF, tethering, and virtual webcam toggles (including a hardware-free `--demo` mode).
+- **`crates/camdriver-v4l2`** — Linux `v4l2loopback` (`YUV420`/`YU12`) virtual webcam sink, sans-I/O on-demand lifecycle controller (`DemandController`), and Unix-socket daemon ↔ GUI IPC (`DaemonIpcServer` / `DaemonIpcClient`).
+- **`crates/camdriver-cli`** — Command-line tool (`camdriver`) for camera discovery, diagnostics, property inspection/editing, focus driving, tethered capture, storage management, live event monitoring, `PipeWire` streaming, and the on-demand `/dev/video0` daemon (`daemon` / `install-service`).
+- **`crates/camdriver-gui`** — Desktop GUI application providing auto-started XGA live preview (GPU pre-allocated double-buffered textures), interactive camera controls, Continuous AF, tethering, and simultaneous `PipeWire` + `/dev/video0` virtual webcam output (including a hardware-free `--demo` mode).
 
 ## Quick Start
 
@@ -156,4 +157,23 @@ cargo run --release -p camdriver-cli -- webcam --continuous-af
 
 # Install camdriver-gui.desktop and camdriver-gui.svg into $XDG_DATA_HOME (or ~/.local/share)
 cargo run --release -p camdriver-cli -- install-desktop
+```
+
+### On-Demand `/dev/video0` Service (`daemon`, `install-service`)
+
+For zero-GUI webcam use in Chrome, Google Meet, and other `V4L2` apps, `camdriver daemon` holds a `v4l2loopback` device open (e.g. `/dev/video0`) and immediately publishes a dark standby slate so `exclusive_caps=1` advertises `VIDEO_CAPTURE` while keeping the Nikon USB handle closed and the mirror down.
+
+The daemon sleeps inside `poll(2)` at `0.0%` CPU until a capture consumer attaches (`V4L2_EVENT_PRI_CLIENT_USAGE`), opens the D850 Live View after a short debounce, and closes the camera again after a `3 s` grace period once the last consumer leaves. When `camdriver-gui` opens, it claims USB over the daemon's Unix domain socket (`$XDG_RUNTIME_DIR/camdriver-daemon.sock`), forwards frames to `/dev/video0` while active, and automatically returns standby duty to the daemon on disconnect or exit.
+
+**Why `1280×720` `YUV420` (`YU12`)?** The Nikon D850's Live View XGA output is `1024×680` (`3:2`). Browsers such as Chrome and Google Meet expect standard `16:9` `YUV420` (`YU12`/`I420`) webcam streams without letterbox distortion, so `camdriver` center-crops `1024×680` to `1024×576` (`16:9`), bilinearly scales to `1280×720`, and converts to planar `I420` by default. Pass `--v4l2-size native` to output uncropped `1024×680` `I420` instead.
+
+```bash
+# Install ~/.local/bin/camdriver (plus camdriver-gui if built beside it) and systemd user unit
+cargo run --release -p camdriver-cli -- install-service
+systemctl --user daemon-reload && systemctl --user enable --now camdriver-daemon.service
+
+# Run directly in the foreground (defaults: auto-detect /dev/video*, 720p, continuous AF on)
+camdriver daemon
+camdriver daemon --device /dev/video0 --v4l2-size 720p
+camdriver daemon --v4l2-size native --no-continuous-af
 ```

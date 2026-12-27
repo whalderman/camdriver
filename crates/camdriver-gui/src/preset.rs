@@ -39,7 +39,7 @@ impl Default for UiPreferences {
             show_peaking: false,
             mirror_horizontal: false,
             ghost_opacity: 0,
-            auto_start_webcam: false,
+            auto_start_webcam: true,
             keep_lv_awake: true,
             auto_reconnect: true,
             trim: StreamTrim::default(),
@@ -525,6 +525,7 @@ mod tests {
     #[test]
     fn round_trips_default_config_and_custom_presets() {
         let mut cfg = StudioConfig::default();
+        assert!(cfg.ui.auto_start_webcam);
         cfg.ui.show_thirds = true;
         cfg.ui.show_histogram = true;
         cfg.ui.mirror_horizontal = true;

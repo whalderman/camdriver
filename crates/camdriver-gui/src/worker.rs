@@ -12,14 +12,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use camdriver_frame::{
     ContinuousAfController, FocusRoi, FrameDecoder, FrameDimensions, LuminanceHistogram,
-    PreviewOverlayConfig, SlateKind, StreamTrim, StreamTrimLut, apply_preview_overlays_in_place,
-    measure_rgba_focus, render_standby_slate_rgba, sample_wb_warmth_trim,
+    PixelFormat, PreviewOverlayConfig, SlateKind, StreamTrim, StreamTrimLut,
+    apply_preview_overlays_in_place, crop_scale_rgba, measure_rgba_focus,
+    render_standby_slate_rgba, rgba_to_format, sample_wb_warmth_trim,
 };
 use camdriver_pipewire::{VirtualWebcam, VirtualWebcamConfig, VirtualWebcamStats};
 use camdriver_usb::{
     CameraDescriptor, CameraSelector, LiveViewOptions, NikonLiveView, UsbError, UsbPtpSession,
     select_af_f_value,
 };
+#[cfg(unix)]
+use camdriver_v4l2::DaemonIpcClient;
+use camdriver_v4l2::{V4l2LoopbackSink, V4l2OutputSize};
 use ptp_core::{
     DataTypeCode, DevicePropCode, DevicePropDesc, EventCode, LensDriveDirection,
     LiveViewHeaderInfo, LiveViewSize, ObjectFormatCode, PropValue, PtpError, ResponseCode, nikon,
@@ -51,6 +55,9 @@ pub const INSPECTOR_PROPS: [DevicePropCode; 17] = [
 
 const MAX_RECENT_CAPTURES: usize = 24;
 const DEFAULT_WEBCAM_FPS: u32 = 30;
+const V4L2_DIMS: FrameDimensions = V4l2OutputSize::Hd720p.dimensions();
+const DAEMON_CLAIM_TIMEOUT: Duration = Duration::from_millis(500);
+const DEFAULT_DAEMON_V4L2_LABEL: &str = "/dev/video0";
 const LV_BUSY_SLEEP: Duration = Duration::from_millis(4);
 const LV_TARGET_INTERVAL: Duration = Duration::from_millis(33);
 const AF_POLL_INTERVAL: Duration = Duration::from_millis(60);
@@ -444,6 +451,13 @@ struct WorkerRuntime<'a> {
     webcam: Option<VirtualWebcam>,
     webcam_dims: Option<FrameDimensions>,
     webcam_mode: WebcamOutputMode,
+    #[cfg(unix)]
+    daemon_ipc: Option<DaemonIpcClient>,
+    v4l2_direct: Option<V4l2LoopbackSink>,
+    v4l2_label: Option<String>,
+    v4l2_scaled_rgba: Vec<u8>,
+    v4l2_i420_buf: Vec<u8>,
+    v4l2_slate_i420: Option<(SlateKind, Vec<u8>)>,
     privacy_slate_buf: Vec<u8>,
     privacy_slate_dims: Option<FrameDimensions>,
     reconnect_slate_buf: Vec<u8>,
@@ -497,6 +511,13 @@ impl<'a> WorkerRuntime<'a> {
             webcam: None,
             webcam_dims: None,
             webcam_mode: WebcamOutputMode::Live,
+            #[cfg(unix)]
+            daemon_ipc: None,
+            v4l2_direct: None,
+            v4l2_label: None,
+            v4l2_scaled_rgba: Vec::new(),
+            v4l2_i420_buf: Vec::new(),
+            v4l2_slate_i420: None,
             privacy_slate_buf: Vec::new(),
             privacy_slate_dims: None,
             reconnect_slate_buf: Vec::new(),
@@ -1034,16 +1055,147 @@ impl<'a> WorkerRuntime<'a> {
     fn set_webcam_output_mode(&mut self, mode: WebcamOutputMode, evt_tx: &Sender<WorkerEvent>) {
         self.webcam_mode = mode;
         Self::emit(evt_tx, WorkerEvent::WebcamOutputModeChanged(mode));
-        if mode == WebcamOutputMode::Privacy
-            && let (Some(cam), Some(dims)) = (self.webcam.as_ref(), self.webcam_dims)
+        if mode == WebcamOutputMode::Privacy {
+            if let (Some(cam), Some(dims)) = (self.webcam.as_ref(), self.webcam_dims) {
+                ensure_slate(
+                    &mut self.privacy_slate_buf,
+                    &mut self.privacy_slate_dims,
+                    dims,
+                    SlateKind::PrivacyPaused,
+                );
+                cam.publish_rgba(&self.privacy_slate_buf, dims);
+            }
+            self.publish_v4l2_slate(SlateKind::PrivacyPaused);
+        }
+    }
+
+    fn v4l2_active(&self) -> bool {
+        self.v4l2_label.is_some()
+    }
+
+    fn ensure_daemon_claimed(&mut self) {
+        #[cfg(unix)]
+        if self.daemon_ipc.is_none()
+            && let Some(client) =
+                DaemonIpcClient::try_connect_and_claim(None, DAEMON_CLAIM_TIMEOUT)
         {
-            ensure_slate(
-                &mut self.privacy_slate_buf,
-                &mut self.privacy_slate_dims,
-                dims,
-                SlateKind::PrivacyPaused,
+            self.v4l2_direct = None;
+            self.daemon_ipc = Some(client);
+        }
+    }
+
+    fn release_daemon_claim(&mut self) {
+        self.v4l2_direct = None;
+        self.v4l2_label = None;
+        #[cfg(unix)]
+        {
+            self.daemon_ipc = None;
+        }
+    }
+
+    fn start_v4l2(&mut self, evt_tx: &Sender<WorkerEvent>) -> Option<String> {
+        #[cfg(unix)]
+        if self.daemon_ipc.is_some() {
+            let label = DEFAULT_DAEMON_V4L2_LABEL.to_owned();
+            self.v4l2_label = Some(label.clone());
+            return Some(label);
+        }
+
+        if let Some(sink) = self.v4l2_direct.as_ref() {
+            let label = sink.path().display().to_string();
+            self.v4l2_label = Some(label.clone());
+            return Some(label);
+        }
+
+        match V4l2LoopbackSink::open_auto_or_path(None, V4L2_DIMS, DEFAULT_WEBCAM_FPS) {
+            Ok(sink) => {
+                let label = sink.path().display().to_string();
+                self.v4l2_direct = Some(sink);
+                self.v4l2_label = Some(label.clone());
+                Some(label)
+            }
+            Err(err) => {
+                Self::notice(
+                    evt_tx,
+                    NoticeKind::Warning,
+                    format!("V4L2 loopback unavailable ({err}); using PipeWire only"),
+                );
+                self.v4l2_label = None;
+                None
+            }
+        }
+    }
+
+    fn publish_v4l2_rgba(&mut self, dims: FrameDimensions) {
+        if !self.v4l2_active() {
+            return;
+        }
+        if !crop_scale_rgba(&self.clean_rgba_buf, dims, V4L2_DIMS, &mut self.v4l2_scaled_rgba) {
+            return;
+        }
+        rgba_to_format(
+            &self.v4l2_scaled_rgba,
+            V4L2_DIMS,
+            PixelFormat::I420,
+            &mut self.v4l2_i420_buf,
+        );
+        send_v4l2_i420(
+            #[cfg(unix)]
+            &mut self.daemon_ipc,
+            &mut self.v4l2_direct,
+            &mut self.v4l2_label,
+            &self.v4l2_i420_buf,
+        );
+    }
+
+    fn publish_v4l2_slate(&mut self, kind: SlateKind) {
+        if !self.v4l2_active() {
+            return;
+        }
+        let needs_render = !matches!(self.v4l2_slate_i420.as_ref(), Some((k, buf)) if *k == kind && !buf.is_empty());
+        if needs_render {
+            render_standby_slate_rgba(
+                V4L2_DIMS.width,
+                V4L2_DIMS.height,
+                kind,
+                &mut self.v4l2_scaled_rgba,
             );
-            cam.publish_rgba(&self.privacy_slate_buf, dims);
+            let mut buf = Vec::new();
+            rgba_to_format(&self.v4l2_scaled_rgba, V4L2_DIMS, PixelFormat::I420, &mut buf);
+            self.v4l2_slate_i420 = Some((kind, buf));
+        }
+        if let Some((_, buf)) = self.v4l2_slate_i420.as_ref() {
+            send_v4l2_i420(
+                #[cfg(unix)]
+                &mut self.daemon_ipc,
+                &mut self.v4l2_direct,
+                &mut self.v4l2_label,
+                buf,
+            );
+        }
+    }
+
+    fn emit_webcam_status(&self, evt_tx: &Sender<WorkerEvent>) {
+        if let Some(cam) = self.webcam.as_ref() {
+            let label = compose_webcam_node_name(cam.node_name(), self.v4l2_label.as_deref());
+            Self::emit(
+                evt_tx,
+                WorkerEvent::WebcamStatus(WebcamStatus::from_stats(&label, cam.stats())),
+            );
+        } else if let Some(v4l2_label) = self.v4l2_label.as_deref() {
+            Self::emit(
+                evt_tx,
+                WorkerEvent::WebcamStatus(WebcamStatus {
+                    enabled: true,
+                    streaming: true,
+                    node_name: v4l2_label.to_owned(),
+                    format_name: PixelFormat::I420.name().to_owned(),
+                    frames_published: 0,
+                    frames_delivered: 0,
+                }),
+            );
+        } else {
+            Self::emit(evt_tx, WorkerEvent::WebcamStatus(WebcamStatus::off()));
         }
     }
 
@@ -1058,6 +1210,7 @@ impl<'a> WorkerRuntime<'a> {
         self.latest_frame.clear();
         self.recording = false;
         self.af_in_flight = None;
+        self.ensure_daemon_claimed();
 
         let mut session = match UsbPtpSession::open(&selector) {
             Ok(s) => s,
@@ -1139,6 +1292,7 @@ impl<'a> WorkerRuntime<'a> {
 
     fn disconnect(&mut self, evt_tx: &Sender<WorkerEvent>) {
         self.stop_webcam(evt_tx);
+        self.release_daemon_claim();
         if self.recording
             && let Some(session) = self.session.session_mut()
         {
@@ -1327,7 +1481,7 @@ impl<'a> WorkerRuntime<'a> {
             self.stop_webcam(evt_tx);
             return;
         }
-        if self.webcam.is_some() {
+        if self.webcam.is_some() || self.v4l2_active() {
             return;
         }
         if !self.session.is_live_view() {
@@ -1345,36 +1499,59 @@ impl<'a> WorkerRuntime<'a> {
     }
 
     fn start_webcam(&mut self, dims: FrameDimensions, evt_tx: &Sender<WorkerEvent>) {
+        let v4l2_label = self.start_v4l2(evt_tx);
         let cfg = VirtualWebcamConfig::new(&self.model_display, dims, DEFAULT_WEBCAM_FPS);
         match VirtualWebcam::start(cfg) {
             Ok(cam) => {
-                let status = WebcamStatus::from_stats(cam.node_name(), cam.stats());
-                let node_name = cam.node_name().to_owned();
+                let display_name =
+                    compose_webcam_node_name(cam.node_name(), v4l2_label.as_deref());
                 self.webcam_dims = Some(dims);
                 self.webcam = Some(cam);
                 self.last_webcam_report = Instant::now();
-                Self::emit(evt_tx, WorkerEvent::WebcamStatus(status));
+                self.emit_webcam_status(evt_tx);
                 Self::notice(
                     evt_tx,
                     NoticeKind::Success,
-                    format!("PipeWire webcam active: {node_name}"),
+                    format!("Webcam active: {display_name}"),
                 );
             }
             Err(err) => {
-                Self::emit(evt_tx, WorkerEvent::WebcamStatus(WebcamStatus::off()));
-                Self::notice(
-                    evt_tx,
-                    NoticeKind::Error,
-                    format!("PipeWire webcam failed: {err}"),
-                );
+                self.last_webcam_report = Instant::now();
+                self.emit_webcam_status(evt_tx);
+                if let Some(label) = v4l2_label {
+                    Self::notice(
+                        evt_tx,
+                        NoticeKind::Warning,
+                        format!("PipeWire webcam failed ({err}); V4L2 active on {label}"),
+                    );
+                } else {
+                    Self::notice(
+                        evt_tx,
+                        NoticeKind::Error,
+                        format!("PipeWire webcam failed: {err}"),
+                    );
+                }
             }
         }
     }
 
-    fn stop_webcam(&mut self, evt_tx: &Sender<WorkerEvent>) {
+    fn stop_pipewire_only(&mut self) {
         if let Some(cam) = self.webcam.take() {
             cam.stop();
             self.webcam_dims = None;
+        }
+    }
+
+    fn stop_webcam(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        let had_pw = self.webcam.is_some();
+        let had_v4l2 = self.v4l2_active();
+        if had_v4l2 {
+            self.publish_v4l2_slate(SlateKind::PrivacyPaused);
+            self.v4l2_direct = None;
+            self.v4l2_label = None;
+        }
+        self.stop_pipewire_only();
+        if had_pw || had_v4l2 {
             Self::emit(evt_tx, WorkerEvent::WebcamStatus(WebcamStatus::off()));
         }
     }
@@ -1736,6 +1913,7 @@ impl<'a> WorkerRuntime<'a> {
             );
             cam.publish_rgba(&self.reconnect_slate_buf, dims);
         }
+        self.publish_v4l2_slate(SlateKind::Reconnecting);
     }
 
     fn probe_reconnect_step(&mut self, evt_tx: &Sender<WorkerEvent>) {
@@ -1765,7 +1943,7 @@ impl<'a> WorkerRuntime<'a> {
             return;
         }
         Self::emit(evt_tx, WorkerEvent::Cameras(cameras));
-        let keep_webcam = self.webcam.is_some();
+        let keep_webcam = self.webcam.is_some() || self.v4l2_active();
         let prev_auto = self.auto_start_webcam;
         self.auto_start_webcam = keep_webcam || prev_auto;
         self.connect(selector, true, evt_tx);
@@ -1782,8 +1960,9 @@ impl<'a> WorkerRuntime<'a> {
         self.step_sequence(evt_tx);
 
         let preferred_size = self.desired_lv_size;
-        let keep_awake = self.resilience.keep_lv_awake || self.webcam.is_some();
-        let should_reconnect = self.resilience.auto_reconnect || self.webcam.is_some();
+        let webcam_on = self.webcam.is_some() || self.v4l2_active();
+        let keep_awake = self.resilience.keep_lv_awake || webcam_on;
+        let should_reconnect = self.resilience.auto_reconnect || webcam_on;
         let selector = self.session.selector();
 
         let SessionState::LiveView { lv, .. } = &mut self.session else {
@@ -1876,36 +2055,38 @@ impl<'a> WorkerRuntime<'a> {
         // 1. Apply StreamTrimLut in place (zero-cost no-op at (0, 0, 0)).
         self.trim_lut.apply_rgba_in_place(&mut self.clean_rgba_buf);
 
-        // Reconfigure virtual webcam cleanly if camera JPEG resolution changes.
+        // Reconfigure PipeWire cleanly if camera JPEG resolution changes (V4L2 stays 1280x720).
         if self.webcam.is_some() && self.webcam_dims != Some(dims) {
-            self.stop_webcam(evt_tx);
+            self.stop_pipewire_only();
             self.start_webcam(dims, evt_tx);
         }
 
-        // 2. Feed VirtualWebcam using clean (pre-overlay) RGBA or standby slate.
-        if let Some(cam) = self.webcam.as_ref() {
+        // 2. Feed PipeWire and V4L2 using clean (pre-overlay) RGBA or standby slate.
+        if self.webcam.is_some() || self.v4l2_active() {
             match self.webcam_mode {
-                WebcamOutputMode::Live => cam.publish_rgba(&self.clean_rgba_buf, dims),
+                WebcamOutputMode::Live => {
+                    if let Some(cam) = self.webcam.as_ref() {
+                        cam.publish_rgba(&self.clean_rgba_buf, dims);
+                    }
+                    self.publish_v4l2_rgba(dims);
+                }
                 WebcamOutputMode::Frozen => {}
                 WebcamOutputMode::Privacy => {
-                    ensure_slate(
-                        &mut self.privacy_slate_buf,
-                        &mut self.privacy_slate_dims,
-                        dims,
-                        SlateKind::PrivacyPaused,
-                    );
-                    cam.publish_rgba(&self.privacy_slate_buf, dims);
+                    if let Some(cam) = self.webcam.as_ref() {
+                        ensure_slate(
+                            &mut self.privacy_slate_buf,
+                            &mut self.privacy_slate_dims,
+                            dims,
+                            SlateKind::PrivacyPaused,
+                        );
+                        cam.publish_rgba(&self.privacy_slate_buf, dims);
+                    }
+                    self.publish_v4l2_slate(SlateKind::PrivacyPaused);
                 }
             }
             if self.last_webcam_report.elapsed() >= Duration::from_millis(250) {
                 self.last_webcam_report = Instant::now();
-                Self::emit(
-                    evt_tx,
-                    WorkerEvent::WebcamStatus(WebcamStatus::from_stats(
-                        cam.node_name(),
-                        cam.stats(),
-                    )),
-                );
+                self.emit_webcam_status(evt_tx);
             }
         }
 
@@ -2082,6 +2263,32 @@ pub fn focus_jog_step(velocity: f32) -> Option<(LensDriveDirection, u16)> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let step = ((v.abs() * v.abs()) * 800.0).round().clamp(12.0, 800.0) as u16;
     Some((dir, step))
+}
+
+fn send_v4l2_i420(
+    #[cfg(unix)] daemon_ipc: &mut Option<DaemonIpcClient>,
+    v4l2_direct: &mut Option<V4l2LoopbackSink>,
+    v4l2_label: &mut Option<String>,
+    data: &[u8],
+) {
+    #[cfg(unix)]
+    if let Some(client) = daemon_ipc.as_mut() {
+        if client.send_i420_frame(V4L2_DIMS, data).is_err() {
+            *daemon_ipc = None;
+            *v4l2_label = None;
+        }
+        return;
+    }
+    if let Some(sink) = v4l2_direct.as_mut() {
+        let _ = sink.write_i420(data);
+    }
+}
+
+fn compose_webcam_node_name(pw_node: &str, v4l2_label: Option<&str>) -> String {
+    match v4l2_label {
+        Some(v4l2) => format!("{pw_node} / {v4l2}"),
+        None => pw_node.to_owned(),
+    }
 }
 
 fn ensure_slate(
@@ -2818,5 +3025,17 @@ mod tests {
             CameraActionContext::default(),
         );
         assert!(ram_timeout.contains("timed out"));
+    }
+
+    #[test]
+    fn composes_webcam_node_name_with_optional_v4l2_path() {
+        assert_eq!(
+            compose_webcam_node_name("camdriver.nikon_d850", None),
+            "camdriver.nikon_d850"
+        );
+        assert_eq!(
+            compose_webcam_node_name("camdriver.nikon_d850", Some("/dev/video0")),
+            "camdriver.nikon_d850 / /dev/video0"
+        );
     }
 }

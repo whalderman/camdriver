@@ -339,7 +339,7 @@ impl Default for AppState {
             lv_size: LvSizeOption(LiveViewSize::Xga),
             webcam: WebcamStatus::off(),
             webcam_mode: WebcamOutputMode::Live,
-            auto_start_webcam: false,
+            auto_start_webcam: true,
             runtime: RuntimeFlags::default(),
             resilience: ResilienceFlags::default(),
             af_activity: AfActivity::Idle,

@@ -8,6 +8,7 @@ use args::{Command, format_usage, parse_args};
 mod args;
 mod camera;
 mod capture;
+mod daemon;
 mod desktop;
 mod format;
 mod props;
@@ -42,7 +43,9 @@ fn main() -> ExitCode {
         Command::Delete { handle } => storage::cmd_delete(&cli.selector, handle),
         Command::Events(opts) => camera::cmd_events(&cli.selector, opts),
         Command::Webcam(opts) => webcam::cmd_webcam(&cli.selector, opts),
+        Command::Daemon(opts) => daemon::cmd_daemon(&cli.selector, &opts),
         Command::InstallDesktop => desktop::cmd_install_desktop(),
+        Command::InstallService => desktop::cmd_install_service(),
     };
 
     match result {
