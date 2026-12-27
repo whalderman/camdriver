@@ -11,7 +11,7 @@ The workspace is split into 6 focused crates:
 - **`crates/camdriver-frame`** — SIMD-accelerated `zune-jpeg` decoder and raw video pixel converter supporting `YUY2`, `NV12`, `BGRx`, `RGB`, and `RGBA` with reusable scratch buffers for zero-churn streaming.
 - **`crates/camdriver-pipewire`** — Cross-platform `PipeWire` virtual webcam publisher (`Video/Source`, `media.role=Camera`) running on a dedicated `MainLoop` thread with an `O(1)` buffer-swap mailbox (and a clean non-Linux stub).
 - **`crates/camdriver-cli`** — Command-line tool (`camdriver`) for camera discovery, diagnostics, property inspection/editing, focus driving, tethered capture, storage management, live event monitoring, and XGA `PipeWire` virtual webcam streaming.
-- **`crates/camdriver-gui`** — Desktop GUI application providing live preview, interactive camera controls, tethering, and virtual webcam toggles (including a hardware-free `--demo` mode).
+- **`crates/camdriver-gui`** — Desktop GUI application providing auto-started XGA live preview (GPU pre-allocated double-buffered textures), interactive camera controls, Continuous AF, tethering, and virtual webcam toggles (including a hardware-free `--demo` mode).
 
 ## Quick Start
 
@@ -58,18 +58,20 @@ camdriver events --seconds 15
 
 ### Properties (`props`, `get`, `set`, `reset`)
 
-Properties accept aliases (`iso`, `shutter`, `aperture`, `wb`, `exp-comp`, `program`, `focus-mode`, `metering`, `flash`, `battery`, `image-size`, `compression`, `still-mode`, `burst`, `lv-size`, `lv-zoom`, `recording-media`) or hexadecimal codes (`0x500F`, `0xD1AC`).
+Properties accept aliases (`iso`, `shutter`, `aperture`, `wb`, `exp-comp`, `program`, `focus-mode`, `metering`, `flash`, `battery`, `image-size`, `compression`, `still-mode`, `burst`, `lv-af`, `lv-af-area`, `af-mode`, `lv-selector`, `lv-size`, `lv-zoom`, `recording-media`) or hexadecimal codes (`0x500F`, `0xD061`, `0xD1AC`).
 
 ```bash
-# Show formatted table of all supported properties
+# Show formatted table of all supported properties (including known Nikon vendor props)
 camdriver props
 
 # Detailed readout with raw/formatted values and full enum/range choices
 camdriver get iso
-camdriver get 0x500F
+camdriver get lv-af
 
-# Parse, validate against enum/range constraints, write, and read back
+# Parse named labels or raw values, validate against enum/range constraints, write, and read back
 camdriver set iso 800
+camdriver set lv-af af-f
+camdriver set lv-af-area face-priority
 camdriver set exp-comp -333
 camdriver set lv-size 3
 
@@ -135,4 +137,7 @@ cargo run --release -p camdriver-cli -- webcam --size qvga
 
 # Stop automatically after capturing N frames (useful for smoke testing)
 cargo run --release -p camdriver-cli -- webcam --fps 30 --size xga --frames 90
+
+# Enable AF-F (0xD061) plus non-blocking scene-change continuous autofocus watchdog
+cargo run --release -p camdriver-cli -- webcam --continuous-af
 ```

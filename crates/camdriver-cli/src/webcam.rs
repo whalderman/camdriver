@@ -5,9 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use camdriver_frame::{FrameDecoder, FrameDimensions, PixelFormat};
+use camdriver_frame::{
+    ContinuousAfController, FocusRoi, FrameDecoder, FrameDimensions, PixelFormat,
+    measure_yuy2_focus,
+};
 use camdriver_pipewire::{VirtualWebcam, VirtualWebcamConfig};
-use camdriver_usb::{CameraSelector, LiveViewOptions, NikonLiveView, UsbPtpSession};
+use camdriver_usb::{
+    CameraSelector, LiveViewOptions, NikonLiveView, UsbPtpSession, select_af_f_value,
+};
 use ptp_core::nikon;
 
 use crate::args::WebcamOptions;
@@ -40,6 +45,14 @@ pub fn cmd_webcam(
     }
 
     let model_display = format_model_display(&info.manufacturer, &info.model);
+    if opts.continuous_af
+        && let Ok(desc) = session.get_prop_desc(nikon::LIVE_VIEW_AF_FOCUS)
+    {
+        let af_f = select_af_f_value(&desc);
+        if let Err(err) = session.set_prop_value(nikon::LIVE_VIEW_AF_FOCUS, &af_f) {
+            eprintln!("Warning: could not set camera AF-F mode: {err}");
+        }
+    }
     let lv_opts = LiveViewOptions {
         preferred_size: Some(opts.size),
     };
@@ -73,6 +86,9 @@ pub fn cmd_webcam(
         webcam.node_name(),
         webcam.node_description()
     );
+    if opts.continuous_af {
+        println!("Autofocus    : Continuous AF (AF-F + scene-change watchdog)");
+    }
     if let Some(max) = opts.max_frames {
         println!("Frame Limit  : {max} frames");
     } else {
@@ -118,6 +134,19 @@ fn stream_loop(
     );
     let mut captured = 1u64;
     let mut next_tick = Instant::now() + frame_interval;
+    let mut caf = ContinuousAfController::new();
+    let mut af_in_flight: Option<Instant> = None;
+    let mut last_af_poll = Instant::now();
+    let mut caf_counter = 0u32;
+
+    if opts.continuous_af
+        && live_view.session_mut().start_autofocus().is_ok()
+    {
+        let now = Instant::now();
+        af_in_flight = Some(now);
+        last_af_poll = now;
+        caf.on_af_started(now);
+    }
 
     while !stop.load(Ordering::Acquire) {
         if let Some(max) = opts.max_frames
@@ -126,12 +155,42 @@ fn stream_loop(
             break;
         }
 
+        if let Some(started_at) = af_in_flight
+            && last_af_poll.elapsed() >= Duration::from_millis(60)
+        {
+            last_af_poll = Instant::now();
+            if started_at.elapsed() >= Duration::from_secs(5)
+                || live_view
+                    .session_mut()
+                    .poll_autofocus_complete()
+                    .unwrap_or(true)
+            {
+                af_in_flight = None;
+                caf.on_af_finished(Instant::now());
+            }
+        }
+
         let fmt = webcam.negotiated_format();
         match live_view.poll_frame() {
             Ok(Some(pkt)) => {
                 if let Err(err) = decoder.decode_into(pkt.jpeg, native_dims, fmt, &mut work_buf) {
                     eprintln!("Skipping frame due to JPEG decode error: {err}");
                     continue;
+                }
+                if opts.continuous_af && af_in_flight.is_none() && fmt == PixelFormat::Yuy2 {
+                    caf_counter = caf_counter.saturating_add(1);
+                    if caf_counter >= 3 {
+                        caf_counter = 0;
+                        let roi = FocusRoi::from_box_or_center(native_dims, None);
+                        let metrics = measure_yuy2_focus(&work_buf, native_dims, roi);
+                        if caf.observe_frame(metrics, Instant::now())
+                            && live_view.session_mut().start_autofocus().is_ok()
+                        {
+                            let now = Instant::now();
+                            af_in_flight = Some(now);
+                            last_af_poll = now;
+                        }
+                    }
                 }
                 webcam.publish_frame(&mut work_buf, fmt);
                 captured += 1;

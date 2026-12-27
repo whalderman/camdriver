@@ -3,6 +3,7 @@
 use core::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::image::{self, Image};
@@ -11,8 +12,8 @@ use iced::widget::{button, column, container, pick_list, row, rule, scrollable, 
 use iced::window::Screenshot;
 use iced::{Alignment, ContentFit, Element, Length, Padding, Subscription, Task, window};
 use ptp_core::{
-    DevicePropCode, DevicePropDesc, LensDriveDirection, LiveViewHeaderInfo, LiveViewSize,
-    PropAccess, PropForm, PropValue, format_prop_value,
+    DataTypeCode, DevicePropCode, DevicePropDesc, LensDriveDirection, LiveViewHeaderInfo,
+    LiveViewSize, PropAccess, PropForm, PropValue, format_prop_value, nikon,
 };
 
 use camdriver_usb::{CameraDescriptor, CameraSelector};
@@ -45,11 +46,13 @@ pub enum Message {
     SetProp(DevicePropCode, PropOption),
     Autofocus,
     CancelAutofocus,
+    ToggleContinuousAf,
     SelectFocusStep(FocusStep),
     DriveLens(LensDriveDirection, u16),
     RefreshStorage,
     DownloadCapture(u32, String),
     DismissNotice,
+    FrameAllocated(Option<image::Allocation>),
     WindowIdResolved(Option<window::Id>),
     ScreenshotCaptured(Screenshot),
 }
@@ -174,6 +177,13 @@ pub enum CameraPhase {
     LiveView,
 }
 
+/// High-level autofocus activity state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfActivity {
+    Idle,
+    Focusing,
+}
+
 /// Pure, testable application state decoupled from Iced rendering and USB I/O.
 #[derive(Debug)]
 pub struct AppState {
@@ -189,10 +199,13 @@ pub struct AppState {
     pub lv_size: LvSizeOption,
     pub webcam: WebcamStatus,
     pub recording: bool,
+    pub af_activity: AfActivity,
+    pub continuous_af: bool,
     pub focus_step: FocusStep,
     pub props: Vec<DevicePropDesc>,
     pub storages: Vec<StorageSummary>,
     pub captures: Vec<CaptureItem>,
+    pub frame_allocation: Option<image::Allocation>,
     pub frame_handle: Option<image::Handle>,
     pub frame_width: u32,
     pub frame_height: u32,
@@ -217,10 +230,13 @@ impl Default for AppState {
             lv_size: LvSizeOption(LiveViewSize::Xga),
             webcam: WebcamStatus::off(),
             recording: false,
+            af_activity: AfActivity::Idle,
+            continuous_af: false,
             focus_step: FocusStep::Medium,
             props: Vec::new(),
             storages: Vec::new(),
             captures: Vec::new(),
+            frame_allocation: None,
             frame_handle: None,
             frame_width: 0,
             frame_height: 0,
@@ -262,6 +278,7 @@ impl AppState {
         state.phase = CameraPhase::LiveView;
         state.lv_size = LvSizeOption(demo::demo_lv_size());
         state.webcam = demo::demo_webcam_status();
+        state.continuous_af = true;
         state.frame_width = demo::DEMO_WIDTH;
         state.frame_height = demo::DEMO_HEIGHT;
         state.fps = 29.4;
@@ -303,11 +320,14 @@ impl AppState {
             WorkerEvent::Disconnected => {
                 self.phase = CameraPhase::Disconnected;
                 self.recording = false;
+                self.af_activity = AfActivity::Idle;
+                self.continuous_af = false;
                 self.webcam = WebcamStatus::off();
                 self.battery_percent = None;
                 self.props.clear();
                 self.storages.clear();
                 self.captures.clear();
+                self.frame_allocation = None;
                 self.frame_handle = None;
                 self.frame_width = 0;
                 self.frame_height = 0;
@@ -328,19 +348,6 @@ impl AppState {
                     self.header_info = None;
                 }
             }
-            WorkerEvent::Frame {
-                rgba,
-                width,
-                height,
-                fps,
-                header,
-            } => {
-                self.frame_width = width;
-                self.frame_height = height;
-                self.fps = fps;
-                self.header_info = header;
-                self.frame_handle = Some(image::Handle::from_rgba(width, height, rgba));
-            }
             WorkerEvent::WebcamStatus(status) => {
                 self.webcam = status;
             }
@@ -353,6 +360,16 @@ impl AppState {
             }
             WorkerEvent::BatteryUpdated(pct) => {
                 self.battery_percent = Some(pct);
+            }
+            WorkerEvent::AutofocusActive(active) => {
+                self.af_activity = if active {
+                    AfActivity::Focusing
+                } else {
+                    AfActivity::Idle
+                };
+            }
+            WorkerEvent::ContinuousAfState(enabled) => {
+                self.continuous_af = enabled;
             }
             WorkerEvent::StorageUpdated { storages, captures } => {
                 self.storages = storages;
@@ -376,7 +393,10 @@ impl AppState {
     /// Reduces a GUI [`Message`] into state updates and an optional [`WorkerCmd`].
     pub fn reduce(&mut self, msg: &Message) -> Option<WorkerCmd> {
         match msg {
-            Message::Tick | Message::WindowIdResolved(_) | Message::ScreenshotCaptured(_) => None,
+            Message::Tick
+            | Message::FrameAllocated(_)
+            | Message::WindowIdResolved(_)
+            | Message::ScreenshotCaptured(_) => None,
             Message::RefreshCameras => (!self.demo_mode).then_some(WorkerCmd::RefreshCameras),
             Message::SelectCamera(opt) => {
                 self.selected_camera = Some(opt.clone());
@@ -490,6 +510,14 @@ impl AppState {
             Message::CancelAutofocus => {
                 (!self.demo_mode && self.is_connected()).then_some(WorkerCmd::CancelAutofocus)
             }
+            Message::ToggleContinuousAf => {
+                if self.demo_mode {
+                    self.continuous_af = !self.continuous_af;
+                    return None;
+                }
+                self.is_connected()
+                    .then_some(WorkerCmd::SetContinuousAf(!self.continuous_af))
+            }
             Message::SelectFocusStep(step) => {
                 self.focus_step = *step;
                 None
@@ -555,33 +583,47 @@ pub struct App {
     pub state: AppState,
     worker: Option<WorkerHandle>,
     drain_buf: Vec<WorkerEvent>,
+    frame_upload_in_flight: bool,
+    live_frames_presented: u64,
+    boot_instant: Instant,
     screenshot_path: Option<PathBuf>,
     screenshot_frames_waited: u8,
     screenshot_requested: bool,
 }
 
 impl App {
-    /// Creates the application and kicks off initial USB discovery unless `--demo` is set.
+    /// Creates the application, auto-connecting and starting XGA Live View unless `--demo` is set.
     pub fn boot(demo_mode: bool, screenshot_path: Option<PathBuf>) -> (Self, Task<Message>) {
+        let now = Instant::now();
         if demo_mode {
             let state = AppState::demo();
+            let (init_task, uploading) = match state.frame_handle.clone() {
+                Some(handle) => (
+                    image::allocate(handle).map(|res| Message::FrameAllocated(res.ok())),
+                    true,
+                ),
+                None => (Task::none(), false),
+            };
             return (
                 Self {
                     state,
                     worker: None,
                     drain_buf: Vec::new(),
+                    frame_upload_in_flight: uploading,
+                    live_frames_presented: 0,
+                    boot_instant: now,
                     screenshot_path,
                     screenshot_frames_waited: 0,
                     screenshot_requested: false,
                 },
-                Task::none(),
+                init_task,
             );
         }
 
         let mut state = AppState::default();
         let worker = match WorkerHandle::spawn() {
             Ok(w) => {
-                if w.send(WorkerCmd::RefreshCameras) {
+                if w.send(WorkerCmd::Bootstrap) {
                     state.in_flight = state.in_flight.saturating_add(1);
                 }
                 Some(w)
@@ -600,12 +642,36 @@ impl App {
                 state,
                 worker,
                 drain_buf: Vec::new(),
+                frame_upload_in_flight: false,
+                live_frames_presented: 0,
+                boot_instant: now,
                 screenshot_path,
                 screenshot_frames_waited: 0,
                 screenshot_requested: false,
             },
             Task::none(),
         )
+    }
+
+    fn maybe_start_frame_upload(&mut self) -> Task<Message> {
+        if self.frame_upload_in_flight {
+            return Task::none();
+        }
+        let Some(worker) = self.worker.as_ref() else {
+            return Task::none();
+        };
+        let Some(frame) = worker.take_latest_frame() else {
+            return Task::none();
+        };
+
+        self.state.frame_width = frame.width;
+        self.state.frame_height = frame.height;
+        self.state.fps = frame.fps;
+        self.state.header_info = frame.header;
+        self.frame_upload_in_flight = true;
+
+        let handle = image::Handle::from_rgba(frame.width, frame.height, frame.rgba);
+        image::allocate(handle).map(|res| Message::FrameAllocated(res.ok()))
     }
 
     /// Handles application messages and drains worker events.
@@ -618,14 +684,33 @@ impl App {
                         self.state.apply_worker_event(evt);
                     }
                 }
+                let upload_task = self.maybe_start_frame_upload();
                 if self.screenshot_path.is_some() && !self.screenshot_requested {
                     self.screenshot_frames_waited = self.screenshot_frames_waited.saturating_add(1);
-                    if self.screenshot_frames_waited >= 3 {
+                    let ready = if self.state.demo_mode {
+                        self.state.frame_allocation.is_some() && self.screenshot_frames_waited >= 2
+                    } else {
+                        (self.live_frames_presented >= 8 && self.state.frame_allocation.is_some())
+                            || self.boot_instant.elapsed() >= Duration::from_secs(8)
+                    };
+                    if ready {
                         self.screenshot_requested = true;
-                        return window::oldest().map(Message::WindowIdResolved);
+                        return Task::batch([
+                            upload_task,
+                            window::oldest().map(Message::WindowIdResolved),
+                        ]);
                     }
                 }
-                Task::none()
+                upload_task
+            }
+            Message::FrameAllocated(maybe_alloc) => {
+                self.frame_upload_in_flight = false;
+                if let Some(alloc) = maybe_alloc {
+                    self.state.frame_handle = Some(alloc.handle().clone());
+                    self.state.frame_allocation = Some(alloc);
+                    self.live_frames_presented = self.live_frames_presented.saturating_add(1);
+                }
+                self.maybe_start_frame_upload()
             }
             Message::WindowIdResolved(Some(id)) => {
                 window::screenshot(id).map(Message::ScreenshotCaptured)
@@ -829,11 +914,16 @@ fn view_top_bar_actions(state: &AppState, connected: bool) -> Element<'_, Messag
 }
 
 fn view_stage(state: &AppState) -> Element<'_, Message> {
-    let viewport_content: Element<'_, Message> = if let Some(handle) = state.frame_handle.as_ref() {
+    let active_handle = state
+        .frame_allocation
+        .as_ref()
+        .map(image::Allocation::handle)
+        .or(state.frame_handle.as_ref());
+
+    let viewport_content: Element<'_, Message> = if let Some(handle) = active_handle {
         let img = Image::new(handle.clone())
             .content_fit(ContentFit::Contain)
-            .width(Length::Shrink)
-            .height(Length::Shrink);
+            .expand(true);
 
         container(img)
             .padding(1)
@@ -949,6 +1039,37 @@ fn view_notice_banner(kind: NoticeKind, message: &str) -> Element<'_, Message> {
         .into()
 }
 
+fn focus_badge(state: &AppState) -> (&'static str, iced::Color, iced::Color, iced::Color) {
+    if state.af_activity == AfActivity::Focusing {
+        return (
+            "Focusing…",
+            theme::ACCENT_WARN_BG,
+            theme::ACCENT_WARN_BORDER,
+            theme::ACCENT_WARN_TEXT,
+        );
+    }
+    match state.header_info.map(|h| h.focus_state) {
+        Some(2) => (
+            "AF Locked",
+            theme::ACCENT_LIVE_BG,
+            theme::ACCENT_LIVE_BORDER,
+            theme::ACCENT_LIVE_TEXT,
+        ),
+        Some(1) => (
+            "Searching",
+            theme::ACCENT_WARN_BG,
+            theme::ACCENT_WARN_BORDER,
+            theme::ACCENT_WARN_TEXT,
+        ),
+        _ => (
+            "MF / Idle",
+            theme::BG_ELEVATED,
+            theme::BORDER_SUBTLE,
+            theme::TEXT_MUTED,
+        ),
+    }
+}
+
 fn view_telemetry_bar(state: &AppState) -> Element<'_, Message> {
     let res_text = if state.frame_width > 0 && state.frame_height > 0 {
         format!("{}×{}", state.frame_width, state.frame_height)
@@ -962,27 +1083,7 @@ fn view_telemetry_bar(state: &AppState) -> Element<'_, Message> {
         "0.0 fps".to_owned()
     };
 
-    let (focus_label, focus_bg, focus_border, focus_text) =
-        match state.header_info.map(|h| h.focus_state) {
-            Some(2) => (
-                "AF Locked",
-                theme::ACCENT_LIVE_BG,
-                theme::ACCENT_LIVE_BORDER,
-                theme::ACCENT_LIVE_TEXT,
-            ),
-            Some(1) => (
-                "Searching",
-                theme::ACCENT_WARN_BG,
-                theme::ACCENT_WARN_BORDER,
-                theme::ACCENT_WARN_TEXT,
-            ),
-            _ => (
-                "MF / Idle",
-                theme::BG_ELEVATED,
-                theme::BORDER_SUBTLE,
-                theme::TEXT_MUTED,
-            ),
-        };
+    let (focus_label, focus_bg, focus_border, focus_text) = focus_badge(state);
 
     let af_coords_text = state.header_info.map_or_else(
         || "AF —".to_owned(),
@@ -1100,7 +1201,7 @@ fn section_header(title: &'static str) -> Element<'static, Message> {
 }
 
 fn view_exposure_section(state: &AppState) -> Element<'_, Message> {
-    const FIELDS: [(&str, DevicePropCode); 8] = [
+    const FIELDS: [(&str, DevicePropCode); 7] = [
         ("ISO", DevicePropCode::EXPOSURE_INDEX),
         ("Shutter", DevicePropCode::EXPOSURE_TIME),
         ("Aperture", DevicePropCode::F_NUMBER),
@@ -1108,61 +1209,63 @@ fn view_exposure_section(state: &AppState) -> Element<'_, Message> {
         ("Program", DevicePropCode::EXPOSURE_PROGRAM_MODE),
         ("White Balance", DevicePropCode::WHITE_BALANCE),
         ("Metering", DevicePropCode::EXPOSURE_METERING_MODE),
-        ("Focus Mode", DevicePropCode::FOCUS_MODE),
     ];
 
     let mut col = column![section_header("EXPOSURE & COLOR")].spacing(theme::SPACE_2);
 
     for (label, code) in FIELDS {
-        let control: Element<'_, Message> = if let Some(desc) = state.prop_desc(code) {
-            let current = PropOption {
-                value: desc.current_value.clone(),
-                label: format_prop_value(code, &desc.current_value),
-            };
-            let options = build_prop_options(desc);
-            if desc.access == PropAccess::ReadWrite && !options.is_empty() {
-                theme::arrow_cursor(
-                    pick_list(options, Some(current), move |opt| Message::SetProp(code, opt))
-                        .text_size(theme::FONT_SM)
-                        .padding([5, 10])
-                        .width(Length::Fill)
-                        .style(theme::pick_list_style)
-                        .menu_style(theme::menu_style),
-                )
-            } else {
-                container(
-                    text(current.label)
-                        .size(theme::FONT_SM)
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .width(Length::Fill)
-                .padding([5, 10])
-                .style(theme::chip_style(theme::BG_ELEVATED, theme::BORDER_SUBTLE))
-                .into()
-            }
-        } else {
-            container(text("—").size(theme::FONT_SM).color(theme::TEXT_MUTED))
-                .width(Length::Fill)
-                .padding([5, 10])
-                .style(theme::chip_style(theme::BG_SURFACE, theme::BORDER_SUBTLE))
-                .into()
-        };
-
-        let row_line = row![
-            text(label)
-                .size(theme::FONT_SM)
-                .color(theme::TEXT_SECONDARY)
-                .width(Length::Fixed(96.0))
-                .align_x(Horizontal::Right),
-            control,
-        ]
-        .spacing(theme::SPACE_3)
-        .align_y(Alignment::Center);
-
-        col = col.push(row_line);
+        col = col.push(view_prop_row(state, label, code));
     }
 
     col.into()
+}
+
+fn view_prop_row<'a>(state: &'a AppState, label: &'static str, code: DevicePropCode) -> Element<'a, Message> {
+    let control: Element<'a, Message> = if let Some(desc) = state.prop_desc(code) {
+        let current = PropOption {
+            value: desc.current_value.clone(),
+            label: format_prop_value(code, &desc.current_value),
+        };
+        let options = build_prop_options(desc);
+        if desc.access == PropAccess::ReadWrite && !options.is_empty() {
+            theme::arrow_cursor(
+                pick_list(options, Some(current), move |opt| Message::SetProp(code, opt))
+                    .text_size(theme::FONT_SM)
+                    .padding([5, 10])
+                    .width(Length::Fill)
+                    .style(theme::pick_list_style)
+                    .menu_style(theme::menu_style),
+            )
+        } else {
+            container(
+                text(current.label)
+                    .size(theme::FONT_SM)
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(theme::chip_style(theme::BG_ELEVATED, theme::BORDER_SUBTLE))
+            .into()
+        }
+    } else {
+        container(text("—").size(theme::FONT_SM).color(theme::TEXT_MUTED))
+            .width(Length::Fill)
+            .padding([5, 10])
+            .style(theme::chip_style(theme::BG_SURFACE, theme::BORDER_SUBTLE))
+            .into()
+    };
+
+    row![
+        text(label)
+            .size(theme::FONT_SM)
+            .color(theme::TEXT_SECONDARY)
+            .width(Length::Fixed(96.0))
+            .align_x(Horizontal::Right),
+        control,
+    ]
+    .spacing(theme::SPACE_3)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn build_prop_options(desc: &DevicePropDesc) -> Vec<PropOption> {
@@ -1174,14 +1277,88 @@ fn build_prop_options(desc: &DevicePropDesc) -> Vec<PropOption> {
                 label: format_prop_value(desc.code, val),
             })
             .collect(),
-        PropForm::Range { .. } | PropForm::None => Vec::new(),
+        PropForm::Range { min, max, step } => {
+            expand_range_options(desc.code, desc.data_type, min, max, step, 32)
+        }
+        PropForm::None => Vec::new(),
     }
+}
+
+fn expand_range_options(
+    code: DevicePropCode,
+    data_type: DataTypeCode,
+    min: &PropValue,
+    max: &PropValue,
+    step: &PropValue,
+    max_items: usize,
+) -> Vec<PropOption> {
+    let as_i64 = |val: &PropValue| -> Option<i64> {
+        match *val {
+            PropValue::Int8(v) => Some(i64::from(v)),
+            PropValue::UInt8(v) => Some(i64::from(v)),
+            PropValue::Int16(v) => Some(i64::from(v)),
+            PropValue::UInt16(v) => Some(i64::from(v)),
+            PropValue::Int32(v) => Some(i64::from(v)),
+            PropValue::UInt32(v) => Some(i64::from(v)),
+            PropValue::Int64(v) => Some(v),
+            PropValue::UInt64(v) => i64::try_from(v).ok(),
+            _ => None,
+        }
+    };
+    let (Some(start), Some(end), Some(stride)) = (as_i64(min), as_i64(max), as_i64(step)) else {
+        return Vec::new();
+    };
+    if stride <= 0 || end < start {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = start;
+    while cur <= end && out.len() < max_items {
+        let value = match data_type {
+            DataTypeCode::INT8 => i8::try_from(cur).ok().map(PropValue::Int8),
+            DataTypeCode::UINT8 => u8::try_from(cur).ok().map(PropValue::UInt8),
+            DataTypeCode::INT16 => i16::try_from(cur).ok().map(PropValue::Int16),
+            DataTypeCode::UINT16 => u16::try_from(cur).ok().map(PropValue::UInt16),
+            DataTypeCode::INT32 => i32::try_from(cur).ok().map(PropValue::Int32),
+            DataTypeCode::UINT32 => u32::try_from(cur).ok().map(PropValue::UInt32),
+            _ => None,
+        };
+        let Some(value) = value else {
+            return Vec::new();
+        };
+        let label = format_prop_value(code, &value);
+        out.push(PropOption { value, label });
+        let Some(next) = cur.checked_add(stride) else {
+            break;
+        };
+        cur = next;
+    }
+    out
 }
 
 fn view_lens_section(state: &AppState) -> Element<'_, Message> {
     let connected = state.is_connected();
+    let caf_btn = wide_button(
+        if state.continuous_af {
+            "Continuous AF On"
+        } else {
+            "Continuous AF"
+        },
+        if state.continuous_af {
+            ButtonTone::LiveActive
+        } else {
+            ButtonTone::Neutral
+        },
+        theme::FONT_SM,
+        [6, 10],
+        connected.then_some(Message::ToggleContinuousAf),
+    );
     let af_btn = wide_button(
-        "Autofocus",
+        if state.af_activity == AfActivity::Focusing {
+            "Focusing…"
+        } else {
+            "Autofocus"
+        },
         ButtonTone::Primary,
         theme::FONT_SM,
         [6, 10],
@@ -1222,9 +1399,12 @@ fn view_lens_section(state: &AppState) -> Element<'_, Message> {
 
     column![
         section_header("LENS & FOCUS"),
+        caf_btn,
         row![af_btn, cancel_af_btn]
             .spacing(theme::SPACE_2)
             .width(Length::Fill),
+        view_prop_row(state, "LV AF Mode", nikon::LIVE_VIEW_AF_FOCUS),
+        view_prop_row(state, "LV AF Area", nikon::LIVE_VIEW_AF_AREA),
         row![
             text("Step Size")
                 .size(theme::FONT_SM)
@@ -1455,10 +1635,11 @@ mod tests {
         assert!(state.webcam.streaming);
         assert_eq!(state.frame_width, demo::DEMO_WIDTH);
         assert_eq!(state.frame_height, demo::DEMO_HEIGHT);
-        assert_eq!(state.props.len(), 8);
+        assert_eq!(state.props.len(), 10);
         assert_eq!(state.storages.len(), 2);
         assert_eq!(state.captures.len(), 4);
         assert_eq!(state.model_chip_text(), "Nikon D850 · V1.31 · 84%");
+        assert!(state.continuous_af);
     }
 
     #[test]

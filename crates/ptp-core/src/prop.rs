@@ -525,7 +525,14 @@ fn format_enum_prop_value(code: DevicePropCode, v: u64) -> Option<&'static str> 
             2 => Some("Card+SDRAM"),
             _ => None,
         },
-        nikon::LIVE_VIEW_AF_MODE => nikon_lv_af_mode_name(v),
+        nikon::LIVE_VIEW_AF_FOCUS => nikon_lv_af_focus_name(v),
+        nikon::LIVE_VIEW_AF_AREA => nikon_lv_af_area_name(v),
+        nikon::AUTOFOCUS_MODE => nikon_autofocus_mode_name(v),
+        nikon::LIVE_VIEW_SELECTOR => match v {
+            0 => Some("Still"),
+            1 => Some("Movie"),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -655,15 +662,133 @@ const fn still_capture_mode_name(v: u64) -> Option<&'static str> {
     }
 }
 
-const fn nikon_lv_af_mode_name(v: u64) -> Option<&'static str> {
+const fn nikon_lv_af_focus_name(v: u64) -> Option<&'static str> {
+    match v {
+        0 => Some("AF-S"),
+        1 | 2 => Some("AF-F"),
+        3 => Some("MF (Fixed)"),
+        4 => Some("MF"),
+        _ => None,
+    }
+}
+
+const fn nikon_lv_af_area_name(v: u64) -> Option<&'static str> {
+    match v {
+        0 => Some("Face-priority"),
+        1 => Some("Wide-area"),
+        2 => Some("Normal-area"),
+        3 => Some("Subject-tracking"),
+        4 => Some("Pinpoint"),
+        _ => None,
+    }
+}
+
+const fn nikon_autofocus_mode_name(v: u64) -> Option<&'static str> {
     match v {
         0 => Some("AF-S"),
         1 => Some("AF-C"),
         2 => Some("AF-A"),
-        3 => Some("MF"),
-        4 => Some("AF-F"),
+        3 => Some("MF (Fixed)"),
+        4 => Some("MF"),
         _ => None,
     }
+}
+
+/// Parses a human-friendly label (e.g. `"af-f"`, `"face-priority"`, `"ISO 400"`,
+/// `"f/2.8"`) against the descriptor's allowed enum or small discrete range values,
+/// falling back to [`PropValue::parse_str`] for raw numeric/string literals.
+pub fn parse_prop_value_for_desc(desc: &DevicePropDesc, input: &str) -> Result<PropValue, PtpError> {
+    let trimmed = input.trim();
+    let lower = trimmed.to_ascii_lowercase();
+
+    match &desc.form {
+        PropForm::Enum(items) => {
+            if let Some(matched) = find_named_value(desc.code, items.iter().cloned(), &lower) {
+                return Ok(matched);
+            }
+        }
+        PropForm::Range { min, max, step } => {
+            let discrete = expand_discrete_range(desc.data_type, min, max, step, 64);
+            if let Some(matched) = find_named_value(desc.code, discrete.into_iter(), &lower) {
+                return Ok(matched);
+            }
+        }
+        PropForm::None => {}
+    }
+
+    PropValue::parse_str(desc.data_type, trimmed)
+}
+
+fn find_named_value(
+    code: DevicePropCode,
+    candidates: impl Iterator<Item = PropValue>,
+    query_lower: &str,
+) -> Option<PropValue> {
+    let mut prefix_match = None;
+    for candidate in candidates {
+        let label = format_prop_value(code, &candidate).to_ascii_lowercase();
+        if label == query_lower {
+            return Some(candidate);
+        }
+        if prefix_match.is_none()
+            && !query_lower.is_empty()
+            && (label.starts_with(query_lower)
+                || label
+                    .split(|ch: char| ch.is_whitespace() || ch == '-')
+                    .next()
+                    == Some(query_lower))
+        {
+            prefix_match = Some(candidate);
+        }
+    }
+    prefix_match
+}
+
+fn expand_discrete_range(
+    data_type: DataTypeCode,
+    min: &PropValue,
+    max: &PropValue,
+    step: &PropValue,
+    max_steps: usize,
+) -> Vec<PropValue> {
+    let (Some(start), Some(end), Some(stride)) = (min.as_i64(), max.as_i64(), step.as_i64()) else {
+        return Vec::new();
+    };
+    if stride <= 0 || end < start {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = start;
+    while cur <= end && out.len() < max_steps {
+        if let Ok(val) = integer_value_from_i64(data_type, cur) {
+            out.push(val);
+        } else {
+            return Vec::new();
+        }
+        let Some(next) = cur.checked_add(stride) else {
+            break;
+        };
+        cur = next;
+    }
+    out
+}
+
+fn integer_value_from_i64(data_type: DataTypeCode, value: i64) -> Result<PropValue, PtpError> {
+    match data_type {
+        DataTypeCode::INT8 => i8::try_from(value).map(PropValue::Int8),
+        DataTypeCode::UINT8 => u8::try_from(value).map(PropValue::UInt8),
+        DataTypeCode::INT16 => i16::try_from(value).map(PropValue::Int16),
+        DataTypeCode::UINT16 => u16::try_from(value).map(PropValue::UInt16),
+        DataTypeCode::INT32 => i32::try_from(value).map(PropValue::Int32),
+        DataTypeCode::UINT32 => u32::try_from(value).map(PropValue::UInt32),
+        DataTypeCode::INT64 => Ok(PropValue::Int64(value)),
+        DataTypeCode::UINT64 => u64::try_from(value).map(PropValue::UInt64),
+        _ => return Err(PtpError::UnsupportedDataType(data_type.0)),
+    }
+    .map_err(|_| PtpError::InvalidPropertyValue {
+        data_type: data_type.0,
+        reason: "range value out of bounds",
+    })
 }
 
 #[cfg(test)]
@@ -879,6 +1004,64 @@ mod tests {
         assert_eq!(
             format_prop_value(nikon::LIVE_VIEW_IMAGE_SIZE, &PropValue::UInt8(3)),
             "XGA (1024×768)"
+        );
+        assert_eq!(
+            format_prop_value(nikon::LIVE_VIEW_AF_FOCUS, &PropValue::UInt8(0)),
+            "AF-S"
+        );
+        assert_eq!(
+            format_prop_value(nikon::LIVE_VIEW_AF_FOCUS, &PropValue::UInt8(2)),
+            "AF-F"
+        );
+        assert_eq!(
+            format_prop_value(nikon::LIVE_VIEW_AF_AREA, &PropValue::UInt8(0)),
+            "Face-priority"
+        );
+    }
+
+    #[test]
+    fn parses_named_prop_values_against_desc() {
+        let lv_af_desc = DevicePropDesc {
+            code: nikon::LIVE_VIEW_AF_FOCUS,
+            data_type: DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(0),
+            current_value: PropValue::UInt8(0),
+            form: PropForm::Enum(Box::new([
+                PropValue::UInt8(0),
+                PropValue::UInt8(2),
+                PropValue::UInt8(3),
+                PropValue::UInt8(4),
+            ])),
+        };
+        assert_eq!(
+            parse_prop_value_for_desc(&lv_af_desc, "af-f").unwrap(),
+            PropValue::UInt8(2)
+        );
+        assert_eq!(
+            parse_prop_value_for_desc(&lv_af_desc, "0").unwrap(),
+            PropValue::UInt8(0)
+        );
+
+        let lv_area_desc = DevicePropDesc {
+            code: nikon::LIVE_VIEW_AF_AREA,
+            data_type: DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(2),
+            current_value: PropValue::UInt8(1),
+            form: PropForm::Range {
+                min: PropValue::UInt8(0),
+                max: PropValue::UInt8(4),
+                step: PropValue::UInt8(1),
+            },
+        };
+        assert_eq!(
+            parse_prop_value_for_desc(&lv_area_desc, "face-priority").unwrap(),
+            PropValue::UInt8(0)
+        );
+        assert_eq!(
+            parse_prop_value_for_desc(&lv_area_desc, "normal").unwrap(),
+            PropValue::UInt8(2)
         );
     }
 

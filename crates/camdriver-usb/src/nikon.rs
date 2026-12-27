@@ -4,7 +4,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ptp_core::nikon::{self, LensDriveDirection, LiveViewFrame, LiveViewSize};
-use ptp_core::{EventCode, EventRecord, ObjectInfo, OperationCode, PropValue, PtpError, ResponseCode};
+use ptp_core::{
+    DevicePropCode, DevicePropDesc, EventCode, EventRecord, ObjectInfo, OperationCode, PropForm,
+    PropValue, PtpError, ResponseCode,
+};
 
 use crate::{UsbError, UsbPtpSession};
 
@@ -63,7 +66,40 @@ fn record_card_event(event: EventRecord, handles: &mut Vec<u32>, complete: &mut 
     }
 }
 
+/// Selects the preferred continuous Live View AF (`AF-F`) value from a Nikon
+/// `LiveViewAfFocus` (`0xD061`) property descriptor.
+///
+/// The `D850` exposes `[0, 2, 3, 4]` where `2` is `AF-F`; entry bodies use `1`.
+#[must_use]
+pub fn select_af_f_value(desc: &DevicePropDesc) -> PropValue {
+    match &desc.form {
+        PropForm::Enum(items) => {
+            if items.contains(&PropValue::UInt8(2)) {
+                PropValue::UInt8(2)
+            } else if items.contains(&PropValue::UInt8(1)) {
+                PropValue::UInt8(1)
+            } else {
+                PropValue::UInt8(2)
+            }
+        }
+        _ => PropValue::UInt8(2),
+    }
+}
+
 impl UsbPtpSession {
+    /// Returns Nikon vendor-specific device property codes via
+    /// `Nikon::GetVendorPropCodes` (`0x90CA`), or an empty slice if unsupported.
+    pub fn nikon_vendor_prop_codes(&mut self) -> Result<Box<[u16]>, UsbError> {
+        match self.with_read_scratch(nikon::GET_VENDOR_PROP_CODES, &[], |payload| {
+            Ok(ptp_core::parse_u16_array(payload)?)
+        }) {
+            Err(UsbError::Ptp(PtpError::DeviceResponse(
+                ResponseCode::OPERATION_NOT_SUPPORTED,
+            ))) => Ok(Box::new([])),
+            other => other,
+        }
+    }
+
     /// Polls Nikon `DeviceReady` (`0x90C8`) until the camera reports `OK` or `timeout` elapses.
     pub fn wait_nikon_ready(&mut self, timeout: Duration) -> Result<(), UsbError> {
         let deadline = Instant::now() + timeout;
@@ -112,8 +148,31 @@ impl UsbPtpSession {
 
     /// Triggers autofocus via `Nikon::AfDrive` (`0x90C1`) and waits for completion.
     pub fn autofocus(&mut self) -> Result<(), UsbError> {
-        self.command(nikon::AF_DRIVE, &[])?;
+        self.start_autofocus()?;
         self.wait_nikon_ready(Duration::from_secs(5))
+    }
+
+    /// Starts an autofocus drive via `Nikon::AfDrive` (`0x90C1`) without blocking.
+    ///
+    /// Poll [`Self::poll_autofocus_complete`] between Live View frames until it
+    /// returns `Ok(true)`.
+    pub fn start_autofocus(&mut self) -> Result<(), UsbError> {
+        self.command(nikon::AF_DRIVE, &[])?;
+        Ok(())
+    }
+
+    /// Performs a single non-blocking readiness check via `Nikon::DeviceReady`
+    /// (`0x90C8`) after [`Self::start_autofocus`].
+    ///
+    /// Returns `Ok(true)` when autofocus finished (locked or reported
+    /// `OutOfFocus` `0xA002`), and `Ok(false)` while still focusing (`DeviceBusy`).
+    pub fn poll_autofocus_complete(&mut self) -> Result<bool, UsbError> {
+        match self.command(nikon::DEVICE_READY, &[]) {
+            Ok(_)
+            | Err(UsbError::Ptp(PtpError::DeviceResponse(nikon::OUT_OF_FOCUS))) => Ok(true),
+            Err(UsbError::Ptp(PtpError::DeviceResponse(ResponseCode::DEVICE_BUSY))) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Cancels an active autofocus drive via `Nikon::AfDriveCancel` (`0x9206`).
@@ -325,6 +384,43 @@ impl NikonLiveView {
             Err(UsbError::Ptp(PtpError::DeviceResponse(nikon::NOT_LIVE_VIEW))) => {
                 self.active = false;
                 Err(PtpError::DeviceResponse(nikon::NOT_LIVE_VIEW).into())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Sets a device property while Live View is active.
+    ///
+    /// Tries a direct `SetDevicePropValue` first; if the camera rejects the
+    /// change with `Nikon::InvalidStatus` (`0xA004`) or `DeviceBusy` (`0x2019`),
+    /// transparently pauses Live View (`0x9202`), writes the property, and
+    /// restarts Live View (`0x9201`).
+    pub fn set_live_view_prop(
+        &mut self,
+        code: DevicePropCode,
+        value: &PropValue,
+    ) -> Result<(), UsbError> {
+        match self.session.set_prop_value(code, value) {
+            Ok(()) => Ok(()),
+            Err(UsbError::Ptp(PtpError::DeviceResponse(resp)))
+                if self.active
+                    && (resp == nikon::INVALID_STATUS || resp == ResponseCode::DEVICE_BUSY) =>
+            {
+                self.session.command(nikon::END_LIVE_VIEW, &[])?;
+                let _ = self.session.wait_nikon_ready(Duration::from_secs(3));
+                self.active = false;
+
+                let set_res = self.session.set_prop_value(code, value);
+                let restart_res = self
+                    .session
+                    .command(nikon::START_LIVE_VIEW, &[])
+                    .and_then(|_| self.session.wait_nikon_ready(Duration::from_secs(5)));
+                if restart_res.is_ok() {
+                    self.active = true;
+                }
+                set_res?;
+                restart_res?;
+                Ok(())
             }
             Err(err) => Err(err),
         }

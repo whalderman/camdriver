@@ -16,6 +16,7 @@ pub const DELETE_IMAGES_IN_SDRAM: OperationCode = OperationCode(0x90C3);
 pub const GET_LARGE_THUMB: OperationCode = OperationCode(0x90C4);
 pub const GET_EVENT: OperationCode = OperationCode(0x90C7);
 pub const DEVICE_READY: OperationCode = OperationCode(0x90C8);
+pub const GET_VENDOR_PROP_CODES: OperationCode = OperationCode(0x90CA);
 pub const AF_AND_CAPTURE_REC_IN_SDRAM: OperationCode = OperationCode(0x90CB);
 pub const START_LIVE_VIEW: OperationCode = OperationCode(0x9201);
 pub const END_LIVE_VIEW: OperationCode = OperationCode(0x9202);
@@ -43,12 +44,20 @@ pub const CAPTURE_COMPLETE_REC_IN_SDRAM: EventCode = EventCode(0xC102);
 pub const PREVIEW_IMAGE_ADDED: EventCode = EventCode(0xC104);
 
 // --- Device property codes ---
+/// Live View AF-area mode (`0` = Face-priority, `1` = Wide-area, `2` = Normal-area,
+/// `3` = Subject-tracking, `4` = Pinpoint).
+pub const LIVE_VIEW_AF_AREA: DevicePropCode = DevicePropCode(0xD05D);
+/// Live View AF focus mode (`0` = AF-S, `1`/`2` = AF-F, `3` = MF (Fixed), `4` = MF).
+pub const LIVE_VIEW_AF_FOCUS: DevicePropCode = DevicePropCode(0xD061);
 pub const SHUTTER_SPEED: DevicePropCode = DevicePropCode(0xD100);
 pub const RECORDING_MEDIA: DevicePropCode = DevicePropCode(0xD10B);
-pub const LIVE_VIEW_AF_MODE: DevicePropCode = DevicePropCode(0xD161);
+/// Autofocus mode (`0` = AF-S, `1` = AF-C, `2` = AF-A, `3` = MF (Fixed), `4` = MF).
+pub const AUTOFOCUS_MODE: DevicePropCode = DevicePropCode(0xD161);
 pub const LIVE_VIEW_STATUS: DevicePropCode = DevicePropCode(0xD1A2);
 pub const LIVE_VIEW_IMAGE_ZOOM_RATIO: DevicePropCode = DevicePropCode(0xD1A3);
 pub const LIVE_VIEW_PROHIBIT_CONDITION: DevicePropCode = DevicePropCode(0xD1A4);
+/// Live View selector (`0` = Still, `1` = Movie).
+pub const LIVE_VIEW_SELECTOR: DevicePropCode = DevicePropCode(0xD1A6);
 /// Note: `libgphoto2` maps `0xD1A9` to `MovieFNumber` on some bodies while
 /// `MovieRecProhibitCondition` uses `0xD0A4` on newer Z-series bodies.
 pub const START_MOVIE_REC_PROHIBIT_CONDITION: DevicePropCode = DevicePropCode(0xD1A9);
@@ -191,6 +200,7 @@ pub const fn operation_name(code: OperationCode) -> Option<&'static str> {
         0x90C4 => Some("Nikon::GetLargeThumb"),
         0x90C7 => Some("Nikon::GetEvent"),
         0x90C8 => Some("Nikon::DeviceReady"),
+        0x90CA => Some("Nikon::GetVendorPropCodes"),
         0x90CB => Some("Nikon::AfAndCaptureRecInSdram"),
         0x9201 => Some("Nikon::StartLiveView"),
         0x9202 => Some("Nikon::EndLiveView"),
@@ -236,12 +246,15 @@ pub const fn event_name(code: EventCode) -> Option<&'static str> {
 #[must_use]
 pub const fn prop_name(code: DevicePropCode) -> Option<&'static str> {
     match code.0 {
+        0xD05D => Some("Nikon::LiveViewAfArea"),
+        0xD061 => Some("Nikon::LiveViewAfFocus"),
         0xD100 => Some("Nikon::ShutterSpeed"),
         0xD10B => Some("Nikon::RecordingMedia"),
-        0xD161 => Some("Nikon::LiveViewAfMode"),
+        0xD161 => Some("Nikon::AutofocusMode"),
         0xD1A2 => Some("Nikon::LiveViewStatus"),
         0xD1A3 => Some("Nikon::LiveViewImageZoomRatio"),
         0xD1A4 => Some("Nikon::LiveViewProhibitCondition"),
+        0xD1A6 => Some("Nikon::LiveViewSelector"),
         0xD1A9 => Some("Nikon::StartMovieRecProhibitCondition"),
         0xD1AC => Some("Nikon::LiveViewImageSize"),
         _ => None,

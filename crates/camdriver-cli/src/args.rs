@@ -102,6 +102,7 @@ pub struct WebcamOptions {
     pub fps: u32,
     pub size: LiveViewSize,
     pub max_frames: Option<u64>,
+    pub continuous_af: bool,
 }
 
 impl Default for WebcamOptions {
@@ -110,6 +111,7 @@ impl Default for WebcamOptions {
             fps: 30,
             size: LiveViewSize::Xga,
             max_frames: None,
+            continuous_af: false,
         }
     }
 }
@@ -534,6 +536,8 @@ fn parse_webcam_args(args: &[String]) -> Result<Command, String> {
                 return Err("--frames must be greater than 0".to_owned());
             }
             opts.max_frames = Some(frames);
+        } else if arg == "--continuous-af" || arg == "--af-f" {
+            opts.continuous_af = true;
         } else {
             return Err(format!("unknown webcam option '{arg}'"));
         }
@@ -568,7 +572,7 @@ Commands:
                                    Download an object or thumbnail to disk
   delete <handle>                  Delete an object from camera storage
   events [--seconds <N>]           Poll and print live camera events
-  webcam [--fps <1..=60>] [--size <xga|vga|qvga>] [--frames <N>]
+  webcam [--fps <1..=60>] [--size <xga|vga|qvga>] [--frames <N>] [--continuous-af]
                                    Stream Live View to a PipeWire virtual webcam (default: xga)
 
 Property names accept aliases (iso, shutter, aperture, wb, exp-comp, lv-size, ...)
@@ -599,7 +603,7 @@ or hexadecimal codes (e.g. 0x500F). Handles and storage IDs accept decimal or 0x
         Some(HelpTopic::Delete) => "Usage: camdriver [--camera <sel>] delete <handle>",
         Some(HelpTopic::Events) => "Usage: camdriver [--camera <sel>] events [--seconds <N>]",
         Some(HelpTopic::Webcam) => {
-            "Usage: camdriver [--camera <sel>] webcam [--fps <1..=60>] [--size <xga|vga|qvga>] [--frames <N>]"
+            "Usage: camdriver [--camera <sel>] webcam [--fps <1..=60>] [--size <xga|vga|qvga>] [--frames <N>] [--continuous-af]"
         }
     }
 }
@@ -822,24 +826,38 @@ mod tests {
                 fps: 30,
                 size: LiveViewSize::Xga,
                 max_frames: None,
+                continuous_af: false,
             })
         );
         assert_eq!(
-            parse_args(&s(&["webcam", "--fps", "60", "--size", "vga", "--frames", "90"]))
-                .unwrap()
-                .command,
+            parse_args(&s(&[
+                "webcam",
+                "--fps",
+                "60",
+                "--size",
+                "vga",
+                "--frames",
+                "90",
+                "--continuous-af",
+            ]))
+            .unwrap()
+            .command,
             Command::Webcam(WebcamOptions {
                 fps: 60,
                 size: LiveViewSize::Vga,
                 max_frames: Some(90),
+                continuous_af: true,
             })
         );
         assert_eq!(
-            parse_args(&s(&["webcam", "--size=QVGA"])).unwrap().command,
+            parse_args(&s(&["webcam", "--size=QVGA", "--af-f"]))
+                .unwrap()
+                .command,
             Command::Webcam(WebcamOptions {
                 fps: 30,
                 size: LiveViewSize::Qvga,
                 max_frames: None,
+                continuous_af: true,
             })
         );
 

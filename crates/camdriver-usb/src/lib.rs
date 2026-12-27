@@ -12,7 +12,7 @@ use ptp_core::{
     ResponseCode, ResponseContainer, StorageInfo, encode_command, encode_data, parse_u32_array,
 };
 
-pub use self::nikon::{LiveViewOptions, NikonLiveView};
+pub use self::nikon::{LiveViewOptions, NikonLiveView, select_af_f_value};
 pub use self::transport::{CameraSelector, PtpTransport, UsbTransport};
 
 mod nikon;
@@ -1193,5 +1193,99 @@ mod tests {
             sent.iter()
                 .all(|p| p.code != nikon_codes::END_LIVE_VIEW.0)
         );
+    }
+
+    #[test]
+    fn vendor_props_nonblocking_af_and_lv_prop_restart() {
+        let (mut session, fake) = open_fake();
+
+        // nikon_vendor_prop_codes
+        let mut prop_list = Vec::new();
+        prop_list.extend_from_slice(&2u32.to_le_bytes());
+        prop_list.extend_from_slice(&0xD05Du16.to_le_bytes());
+        prop_list.extend_from_slice(&0xD061u16.to_le_bytes());
+        fake.push_data(nikon_codes::GET_VENDOR_PROP_CODES, 1, &prop_list);
+        fake.push_response(ResponseCode::OK, 1, &[]);
+        assert_eq!(
+            session.nikon_vendor_prop_codes().unwrap().as_ref(),
+            &[0xD05D, 0xD061]
+        );
+
+        // Non-blocking AF: start_autofocus + poll (busy -> out-of-focus treated as done)
+        fake.push_response(ResponseCode::OK, 2, &[]);
+        fake.push_response(ResponseCode::DEVICE_BUSY, 3, &[]);
+        fake.push_response(nikon_codes::OUT_OF_FOCUS, 4, &[]);
+        session.start_autofocus().unwrap();
+        assert!(!session.poll_autofocus_complete().unwrap());
+        assert!(session.poll_autofocus_complete().unwrap());
+
+        // Start Live View (preferred_size: None)
+        fake.push_response(ResponseCode::OK, 5, &[]); // DeviceReady
+        fake.push_response(ResponseCode::OK, 6, &[]); // StartLiveView
+        fake.push_response(ResponseCode::OK, 7, &[]); // DeviceReady
+        let mut lv = NikonLiveView::start_with_options(
+            session,
+            LiveViewOptions {
+                preferred_size: None,
+            },
+        )
+        .unwrap();
+
+        // set_live_view_prop hits INVALID_STATUS -> pauses LV -> sets -> restarts LV
+        fake.push_response(nikon_codes::INVALID_STATUS, 8, &[]); // initial SetDevicePropValue
+        fake.push_response(ResponseCode::OK, 9, &[]); // EndLiveView
+        fake.push_response(ResponseCode::OK, 10, &[]); // DeviceReady
+        fake.push_response(ResponseCode::OK, 11, &[]); // retry SetDevicePropValue
+        fake.push_response(ResponseCode::OK, 12, &[]); // StartLiveView
+        fake.push_response(ResponseCode::OK, 13, &[]); // DeviceReady
+        lv.set_live_view_prop(nikon_codes::LIVE_VIEW_AF_FOCUS, &PropValue::UInt8(2))
+            .unwrap();
+
+        // Clean Drop sends EndLiveView + DeviceReady + CloseSession
+        fake.push_response(ResponseCode::OK, 14, &[]);
+        fake.push_response(ResponseCode::OK, 15, &[]);
+        fake.push_response(ResponseCode::OK, 16, &[]);
+        drop(lv);
+
+        let cmds: Vec<u16> = fake
+            .sent()
+            .into_iter()
+            .filter(|p| p.kind == ContainerType::Command)
+            .map(|p| p.code)
+            .collect();
+        assert_eq!(cmds[1], nikon_codes::GET_VENDOR_PROP_CODES.0);
+        assert_eq!(cmds[2], nikon_codes::AF_DRIVE.0);
+        assert_eq!(cmds[9], nikon_codes::END_LIVE_VIEW.0);
+        assert_eq!(cmds[11], OperationCode::SET_DEVICE_PROP_VALUE.0);
+        assert_eq!(cmds[12], nikon_codes::START_LIVE_VIEW.0);
+        assert_eq!(cmds.last().copied(), Some(OperationCode::CLOSE_SESSION.0));
+    }
+
+    #[test]
+    fn select_af_f_prefers_d850_value_2_else_1() {
+        let d850 = DevicePropDesc {
+            code: nikon_codes::LIVE_VIEW_AF_FOCUS,
+            data_type: DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(0),
+            current_value: PropValue::UInt8(0),
+            form: PropForm::Enum(Box::new([
+                PropValue::UInt8(0),
+                PropValue::UInt8(2),
+                PropValue::UInt8(3),
+                PropValue::UInt8(4),
+            ])),
+        };
+        assert_eq!(select_af_f_value(&d850), PropValue::UInt8(2));
+
+        let entry = DevicePropDesc {
+            form: PropForm::Enum(Box::new([
+                PropValue::UInt8(0),
+                PropValue::UInt8(1),
+                PropValue::UInt8(3),
+            ])),
+            ..d850
+        };
+        assert_eq!(select_af_f_value(&entry), PropValue::UInt8(1));
     }
 }

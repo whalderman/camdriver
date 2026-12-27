@@ -1,7 +1,9 @@
 //! Device property inspection, writing, and reset commands.
 
 use camdriver_usb::{CameraSelector, UsbPtpSession};
-use ptp_core::{DevicePropCode, PropAccess, PropValue, format_prop_value};
+use ptp_core::{
+    DevicePropCode, PropAccess, format_prop_value, nikon, parse_prop_value_for_desc,
+};
 
 use crate::format::{
     PropRow, format_access, format_allowed_detail, format_props_table, prop_display_name,
@@ -13,13 +15,23 @@ pub fn cmd_props(selector: &CameraSelector) -> Result<(), Box<dyn std::error::Er
     let mut session = UsbPtpSession::open(selector)?;
     let info = session.device_info()?;
 
-    if info.device_properties_supported.is_empty() {
+    let mut codes: Vec<u16> = info.device_properties_supported.to_vec();
+    if let Ok(vendor_codes) = session.nikon_vendor_prop_codes() {
+        for raw in vendor_codes {
+            if nikon::prop_name(DevicePropCode(raw)).is_some() && !codes.contains(&raw) {
+                codes.push(raw);
+            }
+        }
+    }
+    codes.sort_unstable();
+
+    if codes.is_empty() {
         println!("Camera reported no supported device properties.");
         return Ok(());
     }
 
-    let mut rows = Vec::with_capacity(info.device_properties_supported.len());
-    for &raw in &info.device_properties_supported {
+    let mut rows = Vec::with_capacity(codes.len());
+    for raw in codes {
         let code = DevicePropCode(raw);
         let row = match session.get_prop_desc(code) {
             Ok(desc) => PropRow::from_desc(&desc),
@@ -83,7 +95,7 @@ pub fn cmd_set(
         return Err(format!("property {} is read-only", desc.code).into());
     }
 
-    let parsed = PropValue::parse_str(desc.data_type, raw_value)?;
+    let parsed = parse_prop_value_for_desc(&desc, raw_value)?;
     validate_prop_value(&desc, &parsed)?;
 
     session.set_prop_value(prop, &parsed)?;

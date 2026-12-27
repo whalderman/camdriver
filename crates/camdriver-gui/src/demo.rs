@@ -188,6 +188,31 @@ fn demo_props() -> Vec<DevicePropDesc> {
             0x8010,
             &[0x8010, 0x8011, 0x8012, 0x0001],
         ),
+        DevicePropDesc {
+            code: ptp_core::nikon::LIVE_VIEW_AF_FOCUS,
+            data_type: ptp_core::DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(0),
+            current_value: PropValue::UInt8(2),
+            form: PropForm::Enum(Box::new([
+                PropValue::UInt8(0),
+                PropValue::UInt8(2),
+                PropValue::UInt8(3),
+                PropValue::UInt8(4),
+            ])),
+        },
+        DevicePropDesc {
+            code: ptp_core::nikon::LIVE_VIEW_AF_AREA,
+            data_type: ptp_core::DataTypeCode::UINT8,
+            access: PropAccess::ReadWrite,
+            default_value: PropValue::UInt8(2),
+            current_value: PropValue::UInt8(0),
+            form: PropForm::Range {
+                min: PropValue::UInt8(0),
+                max: PropValue::UInt8(4),
+                step: PropValue::UInt8(1),
+            },
+        },
     ]
 }
 

@@ -3,21 +3,25 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use camdriver_frame::{FrameDecoder, FrameDimensions};
+use camdriver_frame::{
+    ContinuousAfController, FocusRoi, FrameDecoder, FrameDimensions, measure_rgba_focus,
+};
 use camdriver_pipewire::{VirtualWebcam, VirtualWebcamConfig, VirtualWebcamStats};
 use camdriver_usb::{
     CameraDescriptor, CameraSelector, LiveViewOptions, NikonLiveView, UsbPtpSession,
+    select_af_f_value,
 };
 use ptp_core::{
     DevicePropCode, DevicePropDesc, LensDriveDirection, LiveViewHeaderInfo, LiveViewSize,
-    ObjectFormatCode, PropValue,
+    ObjectFormatCode, PropValue, nikon,
 };
 
-/// Ordered list of exposure and color properties surfaced in the control inspector.
-pub const INSPECTOR_PROPS: [DevicePropCode; 8] = [
+/// Ordered list of exposure, color, and Live View AF properties surfaced in the inspector.
+pub const INSPECTOR_PROPS: [DevicePropCode; 10] = [
     DevicePropCode::EXPOSURE_INDEX,
     DevicePropCode::EXPOSURE_TIME,
     DevicePropCode::F_NUMBER,
@@ -26,11 +30,17 @@ pub const INSPECTOR_PROPS: [DevicePropCode; 8] = [
     DevicePropCode::WHITE_BALANCE,
     DevicePropCode::EXPOSURE_METERING_MODE,
     DevicePropCode::FOCUS_MODE,
+    nikon::LIVE_VIEW_AF_FOCUS,
+    nikon::LIVE_VIEW_AF_AREA,
 ];
 
 const MAX_RECENT_CAPTURES: usize = 24;
 const DEFAULT_WEBCAM_FPS: u32 = 30;
 const LV_BUSY_SLEEP: Duration = Duration::from_millis(4);
+const LV_TARGET_INTERVAL: Duration = Duration::from_millis(33);
+const AF_POLL_INTERVAL: Duration = Duration::from_millis(60);
+const AF_TIMEOUT: Duration = Duration::from_secs(5);
+const CAF_MEASURE_EVERY_FRAMES: u32 = 3;
 
 /// Severity level for inline dismissible status banners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,9 +122,57 @@ impl WebcamStatus {
     }
 }
 
+/// Latest decoded Live View RGBA frame handed to the UI via a zero-backlog mailbox.
+#[derive(Debug)]
+pub struct GuiFramePayload {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub header: Option<LiveViewHeaderInfo>,
+}
+
+#[derive(Debug, Default)]
+struct LatestGuiFrame {
+    slot: Mutex<Option<GuiFramePayload>>,
+}
+
+impl LatestGuiFrame {
+    fn publish(
+        &self,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        fps: f32,
+        header: Option<LiveViewHeaderInfo>,
+    ) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = Some(GuiFramePayload {
+                rgba,
+                width,
+                height,
+                fps,
+                header,
+            });
+        }
+    }
+
+    fn take(&self) -> Option<GuiFramePayload> {
+        self.slot.lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    fn clear(&self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
 /// Commands dispatched from the GUI thread to the background camera worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerCmd {
+    /// Discover connected cameras, connect to the first, and auto-start Live View.
+    Bootstrap,
     RefreshCameras,
     Connect(CameraSelector),
     Disconnect,
@@ -128,6 +186,7 @@ pub enum WorkerCmd {
     },
     Autofocus,
     CancelAutofocus,
+    SetContinuousAf(bool),
     DriveLens {
         direction: LensDriveDirection,
         step: u16,
@@ -153,16 +212,11 @@ pub enum WorkerEvent {
         active: bool,
         size: LiveViewSize,
     },
-    Frame {
-        rgba: Vec<u8>,
-        width: u32,
-        height: u32,
-        fps: f32,
-        header: Option<LiveViewHeaderInfo>,
-    },
     WebcamStatus(WebcamStatus),
     PropUpdated(DevicePropDesc),
     BatteryUpdated(u8),
+    AutofocusActive(bool),
+    ContinuousAfState(bool),
     StorageUpdated {
         storages: Vec<StorageSummary>,
         captures: Vec<CaptureItem>,
@@ -183,6 +237,7 @@ pub enum WorkerEvent {
 pub struct WorkerHandle {
     cmd_tx: Sender<WorkerCmd>,
     evt_rx: Receiver<WorkerEvent>,
+    latest_frame: Arc<LatestGuiFrame>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -191,12 +246,15 @@ impl WorkerHandle {
     pub fn spawn() -> Result<Self, std::io::Error> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
+        let latest_frame = Arc::new(LatestGuiFrame::default());
+        let worker_frame = Arc::clone(&latest_frame);
         let join = thread::Builder::new()
             .name("camdriver-gui-worker".to_owned())
-            .spawn(move || run_worker(&cmd_rx, &evt_tx))?;
+            .spawn(move || run_worker(&cmd_rx, &evt_tx, &worker_frame))?;
         Ok(Self {
             cmd_tx,
             evt_rx,
+            latest_frame,
             join: Some(join),
         })
     }
@@ -211,6 +269,12 @@ impl WorkerHandle {
         while let Ok(evt) = self.evt_rx.try_recv() {
             out.push(evt);
         }
+    }
+
+    /// Takes the most recently decoded Live View frame, dropping older unseen frames.
+    #[must_use]
+    pub fn take_latest_frame(&self) -> Option<GuiFramePayload> {
+        self.latest_frame.take()
     }
 }
 
@@ -250,7 +314,7 @@ impl SessionState {
     }
 }
 
-struct WorkerRuntime {
+struct WorkerRuntime<'a> {
     session: SessionState,
     model_display: String,
     desired_lv_size: LiveViewSize,
@@ -258,15 +322,22 @@ struct WorkerRuntime {
     rgba_buf: Vec<u8>,
     webcam: Option<VirtualWebcam>,
     webcam_dims: Option<FrameDimensions>,
+    latest_frame: &'a LatestGuiFrame,
     fps_window_start: Instant,
     fps_window_frames: u32,
     current_fps: f32,
+    last_frame_at: Instant,
     last_webcam_report: Instant,
     recording: bool,
+    af_in_flight: Option<Instant>,
+    last_af_poll: Instant,
+    continuous_af_enabled: bool,
+    continuous_af: ContinuousAfController,
+    caf_frame_counter: u32,
 }
 
-impl WorkerRuntime {
-    fn new() -> Self {
+impl<'a> WorkerRuntime<'a> {
+    fn new(latest_frame: &'a LatestGuiFrame) -> Self {
         let now = Instant::now();
         Self {
             session: SessionState::Disconnected,
@@ -276,11 +347,18 @@ impl WorkerRuntime {
             rgba_buf: Vec::new(),
             webcam: None,
             webcam_dims: None,
+            latest_frame,
             fps_window_start: now,
             fps_window_frames: 0,
             current_fps: 0.0,
+            last_frame_at: now,
             last_webcam_report: now,
             recording: false,
+            af_in_flight: None,
+            last_af_poll: now,
+            continuous_af_enabled: false,
+            continuous_af: ContinuousAfController::new(),
+            caf_frame_counter: 0,
         }
     }
 
@@ -304,6 +382,10 @@ impl WorkerRuntime {
                 self.disconnect(evt_tx);
                 false
             }
+            WorkerCmd::Bootstrap => {
+                self.bootstrap(evt_tx);
+                true
+            }
             WorkerCmd::RefreshCameras => {
                 match camdriver_usb::list_cameras() {
                     Ok(cameras) => Self::emit(evt_tx, WorkerEvent::Cameras(cameras)),
@@ -312,7 +394,7 @@ impl WorkerRuntime {
                 true
             }
             WorkerCmd::Connect(selector) => {
-                self.connect(selector, evt_tx);
+                self.connect(selector, true, evt_tx);
                 true
             }
             WorkerCmd::Disconnect => {
@@ -347,16 +429,36 @@ impl WorkerRuntime {
         keep_running
     }
 
+    fn bootstrap(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        let cameras = match camdriver_usb::list_cameras() {
+            Ok(cameras) => cameras,
+            Err(err) => {
+                Self::notice(evt_tx, NoticeKind::Error, err.to_string());
+                return;
+            }
+        };
+        let has_camera = !cameras.is_empty();
+        Self::emit(evt_tx, WorkerEvent::Cameras(cameras));
+        if has_camera {
+            self.connect(CameraSelector::First, true, evt_tx);
+        }
+    }
+
     fn handle_device_command(&mut self, cmd: WorkerCmd, evt_tx: &Sender<WorkerEvent>) {
         match cmd {
             WorkerCmd::SetProperty { code, value } => self.set_property(code, &value, evt_tx),
             WorkerCmd::Autofocus => self.run_autofocus(evt_tx),
             WorkerCmd::CancelAutofocus => self.cancel_autofocus(evt_tx),
+            WorkerCmd::SetContinuousAf(enabled) => self.set_continuous_af(enabled, evt_tx),
             WorkerCmd::DriveLens { direction, step } => {
                 if let Some(session) = self.session.session_mut()
                     && let Err(err) = session.drive_lens(direction, step)
                 {
-                    Self::notice(evt_tx, NoticeKind::Warning, format!("Lens drive failed: {err}"));
+                    Self::notice(
+                        evt_tx,
+                        NoticeKind::Warning,
+                        format!("Lens drive failed: {err}"),
+                    );
                 }
             }
             WorkerCmd::CaptureRam => self.capture_ram(evt_tx),
@@ -371,10 +473,37 @@ impl WorkerRuntime {
     }
 
     fn run_autofocus(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        if self.session.is_live_view() {
+            if self.af_in_flight.is_some() {
+                return;
+            }
+            if let Some(session) = self.session.session_mut() {
+                match session.start_autofocus() {
+                    Ok(()) => {
+                        let now = Instant::now();
+                        self.af_in_flight = Some(now);
+                        self.last_af_poll = now;
+                        self.continuous_af.on_af_started(now);
+                        Self::emit(evt_tx, WorkerEvent::AutofocusActive(true));
+                    }
+                    Err(err) => Self::notice(
+                        evt_tx,
+                        NoticeKind::Warning,
+                        format!("Autofocus failed: {err}"),
+                    ),
+                }
+            }
+            return;
+        }
+
         if let Some(session) = self.session.session_mut() {
             match session.autofocus() {
                 Ok(()) => Self::notice(evt_tx, NoticeKind::Success, "Autofocus locked"),
-                Err(err) => Self::notice(evt_tx, NoticeKind::Warning, format!("Autofocus failed: {err}")),
+                Err(err) => Self::notice(
+                    evt_tx,
+                    NoticeKind::Warning,
+                    format!("Autofocus failed: {err}"),
+                ),
             }
         }
     }
@@ -382,16 +511,98 @@ impl WorkerRuntime {
     fn cancel_autofocus(&mut self, evt_tx: &Sender<WorkerEvent>) {
         if let Some(session) = self.session.session_mut() {
             match session.cancel_autofocus() {
-                Ok(()) => Self::notice(evt_tx, NoticeKind::Info, "Autofocus cancelled"),
-                Err(err) => Self::notice(evt_tx, NoticeKind::Warning, format!("Cancel AF failed: {err}")),
+                Ok(()) => {
+                    self.af_in_flight = None;
+                    self.continuous_af.on_af_finished(Instant::now());
+                    Self::emit(evt_tx, WorkerEvent::AutofocusActive(false));
+                    Self::notice(evt_tx, NoticeKind::Info, "Autofocus cancelled");
+                }
+                Err(err) => Self::notice(
+                    evt_tx,
+                    NoticeKind::Warning,
+                    format!("Cancel AF failed: {err}"),
+                ),
             }
         }
     }
 
-    fn connect(&mut self, selector: CameraSelector, evt_tx: &Sender<WorkerEvent>) {
+    fn set_continuous_af(&mut self, enabled: bool, evt_tx: &Sender<WorkerEvent>) {
+        if !enabled {
+            self.continuous_af_enabled = false;
+            self.continuous_af.reset();
+            if self.af_in_flight.is_some()
+                && let Some(session) = self.session.session_mut()
+            {
+                let _ = session.cancel_autofocus();
+                self.af_in_flight = None;
+                Self::emit(evt_tx, WorkerEvent::AutofocusActive(false));
+            }
+            let _ = self.apply_prop_smart(nikon::LIVE_VIEW_AF_FOCUS, &PropValue::UInt8(0), evt_tx);
+            Self::emit(evt_tx, WorkerEvent::ContinuousAfState(false));
+            Self::notice(evt_tx, NoticeKind::Info, "Continuous AF off (AF-S)");
+            return;
+        }
+
+        let target_val = if let Some(session) = self.session.session_mut()
+            && let Ok(desc) = session.get_prop_desc(nikon::LIVE_VIEW_AF_FOCUS)
+        {
+            select_af_f_value(&desc)
+        } else {
+            PropValue::UInt8(2)
+        };
+
+        if let Err(err) = self.apply_prop_smart(nikon::LIVE_VIEW_AF_FOCUS, &target_val, evt_tx) {
+            Self::notice(
+                evt_tx,
+                NoticeKind::Warning,
+                format!("Could not set camera AF-F mode ({err}); using host AF polling"),
+            );
+        }
+
+        self.continuous_af_enabled = true;
+        self.continuous_af.reset();
+        self.caf_frame_counter = 0;
+        Self::emit(evt_tx, WorkerEvent::ContinuousAfState(true));
+        Self::notice(
+            evt_tx,
+            NoticeKind::Success,
+            "Continuous AF active (AF-F + refocus watchdog)",
+        );
+        if self.session.is_live_view() {
+            self.run_autofocus(evt_tx);
+        }
+    }
+
+    fn apply_prop_smart(
+        &mut self,
+        code: DevicePropCode,
+        value: &PropValue,
+        evt_tx: &Sender<WorkerEvent>,
+    ) -> Result<(), camdriver_usb::UsbError> {
+        match &mut self.session {
+            SessionState::Disconnected => return Err(camdriver_usb::UsbError::NoCameraFound),
+            SessionState::Idle { session, .. } => session.set_prop_value(code, value)?,
+            SessionState::LiveView { lv, .. } => lv.set_live_view_prop(code, value)?,
+        }
+        if let Some(session) = self.session.session_mut()
+            && let Ok(desc) = session.get_prop_desc(code)
+        {
+            Self::emit(evt_tx, WorkerEvent::PropUpdated(desc));
+        }
+        Ok(())
+    }
+
+    fn connect(
+        &mut self,
+        selector: CameraSelector,
+        auto_start_lv: bool,
+        evt_tx: &Sender<WorkerEvent>,
+    ) {
         self.stop_webcam(evt_tx);
         self.session = SessionState::Disconnected;
+        self.latest_frame.clear();
         self.recording = false;
+        self.af_in_flight = None;
 
         let mut session = match UsbPtpSession::open(&selector) {
             Ok(s) => s,
@@ -413,17 +624,13 @@ impl WorkerRuntime {
             }
         };
 
-        let model_display = if info.manufacturer.trim().is_empty()
-            || info
-                .model
-                .to_ascii_lowercase()
-                .contains(&info.manufacturer.to_ascii_lowercase())
-        {
-            info.model.clone()
-        } else {
-            format!("{} {}", info.manufacturer.trim(), info.model.trim())
-        };
-        self.model_display = model_display;
+        self.model_display = format_model_display(&info.manufacturer, &info.model);
+        let supports_lv = info
+            .operations_supported
+            .contains(&nikon::START_LIVE_VIEW.0)
+            && info
+                .operations_supported
+                .contains(&nikon::GET_LIVE_VIEW_IMAGE.0);
 
         let battery_percent = session
             .get_prop_desc(DevicePropCode::BATTERY_LEVEL)
@@ -455,11 +662,16 @@ impl WorkerRuntime {
 
         self.session = SessionState::Idle { session, selector };
         Self::emit(evt_tx, WorkerEvent::Connected(Box::new(snapshot)));
-        Self::notice(
-            evt_tx,
-            NoticeKind::Success,
-            format!("Connected to {}", self.model_display),
-        );
+
+        if auto_start_lv && supports_lv {
+            self.start_live_view(self.desired_lv_size, evt_tx);
+        } else {
+            Self::notice(
+                evt_tx,
+                NoticeKind::Success,
+                format!("Connected to {}", self.model_display),
+            );
+        }
     }
 
     fn disconnect(&mut self, evt_tx: &Sender<WorkerEvent>) {
@@ -470,7 +682,13 @@ impl WorkerRuntime {
             let _ = session.stop_movie_rec();
         }
         self.recording = false;
+        self.af_in_flight = None;
+        self.continuous_af_enabled = false;
+        self.continuous_af.reset();
+        self.latest_frame.clear();
         self.session = SessionState::Disconnected;
+        Self::emit(evt_tx, WorkerEvent::AutofocusActive(false));
+        Self::emit(evt_tx, WorkerEvent::ContinuousAfState(false));
         Self::emit(evt_tx, WorkerEvent::MovieState(false));
         Self::emit(
             evt_tx,
@@ -507,12 +725,19 @@ impl WorkerRuntime {
         };
         match NikonLiveView::start_with_options(session, opts) {
             Ok(lv) => {
-                self.fps_window_start = Instant::now();
+                let now = Instant::now();
+                self.fps_window_start = now;
                 self.fps_window_frames = 0;
                 self.current_fps = 0.0;
+                self.last_frame_at = now;
+                self.continuous_af.reset();
                 self.session = SessionState::LiveView { lv, selector, size };
                 Self::emit(evt_tx, WorkerEvent::LiveViewState { active: true, size });
-                Self::notice(evt_tx, NoticeKind::Info, "Live View active");
+                Self::notice(
+                    evt_tx,
+                    NoticeKind::Success,
+                    format!("{} Live View active", self.model_display),
+                );
             }
             Err(err) => {
                 self.session = if let Ok(reopened) = UsbPtpSession::open(&selector) {
@@ -542,6 +767,9 @@ impl WorkerRuntime {
 
     fn stop_live_view(&mut self, evt_tx: &Sender<WorkerEvent>) {
         self.stop_webcam(evt_tx);
+        self.af_in_flight = None;
+        self.latest_frame.clear();
+        Self::emit(evt_tx, WorkerEvent::AutofocusActive(false));
         let prev = std::mem::replace(&mut self.session, SessionState::Disconnected);
         match prev {
             SessionState::LiveView {
@@ -588,18 +816,20 @@ impl WorkerRuntime {
 
     fn set_live_view_size(&mut self, size: LiveViewSize, evt_tx: &Sender<WorkerEvent>) {
         self.desired_lv_size = size;
-        if let SessionState::LiveView {
-            lv,
-            size: active_size,
-            ..
-        } = &mut self.session
-        {
-            match lv.session_mut().set_prop_value(
-                ptp_core::nikon::LIVE_VIEW_IMAGE_SIZE,
+        if matches!(self.session, SessionState::LiveView { .. }) {
+            match self.apply_prop_smart(
+                nikon::LIVE_VIEW_IMAGE_SIZE,
                 &PropValue::UInt8(size as u8),
+                evt_tx,
             ) {
                 Ok(()) => {
-                    *active_size = size;
+                    if let SessionState::LiveView {
+                        size: active_size, ..
+                    } = &mut self.session
+                    {
+                        *active_size = size;
+                    }
+                    self.continuous_af.reset();
                     Self::emit(evt_tx, WorkerEvent::LiveViewState { active: true, size });
                 }
                 Err(err) => Self::notice(
@@ -682,10 +912,7 @@ impl WorkerRuntime {
         value: &PropValue,
         evt_tx: &Sender<WorkerEvent>,
     ) {
-        let Some(session) = self.session.session_mut() else {
-            return;
-        };
-        if let Err(err) = session.set_prop_value(code, value) {
+        if let Err(err) = self.apply_prop_smart(code, value, evt_tx) {
             Self::notice(
                 evt_tx,
                 NoticeKind::Warning,
@@ -693,10 +920,8 @@ impl WorkerRuntime {
             );
             return;
         }
-        if let Ok(desc) = session.get_prop_desc(code) {
-            Self::emit(evt_tx, WorkerEvent::PropUpdated(desc));
-        }
-        if let Ok(bat) = session.get_prop_desc(DevicePropCode::BATTERY_LEVEL)
+        if let Some(session) = self.session.session_mut()
+            && let Ok(bat) = session.get_prop_desc(DevicePropCode::BATTERY_LEVEL)
             && let PropValue::UInt8(pct) = bat.current_value
         {
             Self::emit(evt_tx, WorkerEvent::BatteryUpdated(pct));
@@ -842,7 +1067,53 @@ impl WorkerRuntime {
         }
     }
 
+    fn poll_autofocus_step(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        let Some(started_at) = self.af_in_flight else {
+            return;
+        };
+        if self.last_af_poll.elapsed() < AF_POLL_INTERVAL {
+            return;
+        }
+        self.last_af_poll = Instant::now();
+        let finished = if started_at.elapsed() >= AF_TIMEOUT {
+            true
+        } else if let Some(session) = self.session.session_mut() {
+            matches!(session.poll_autofocus_complete(), Ok(true) | Err(_))
+        } else {
+            true
+        };
+        if finished {
+            self.af_in_flight = None;
+            self.continuous_af.on_af_finished(Instant::now());
+            Self::emit(evt_tx, WorkerEvent::AutofocusActive(false));
+        }
+    }
+
+    fn maybe_run_continuous_af(
+        &mut self,
+        dims: FrameDimensions,
+        header: Option<LiveViewHeaderInfo>,
+        evt_tx: &Sender<WorkerEvent>,
+    ) {
+        if !self.continuous_af_enabled || self.af_in_flight.is_some() {
+            return;
+        }
+        self.caf_frame_counter = self.caf_frame_counter.saturating_add(1);
+        if self.caf_frame_counter < CAF_MEASURE_EVERY_FRAMES {
+            return;
+        }
+        self.caf_frame_counter = 0;
+        let roi = roi_from_header(dims, header);
+        let metrics = measure_rgba_focus(&self.rgba_buf, dims, roi);
+        if self.continuous_af.observe_frame(metrics, Instant::now()) {
+            self.run_autofocus(evt_tx);
+        }
+    }
+
     fn poll_live_view_step(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        // Non-blocking AF completion poll while Live View keeps streaming.
+        self.poll_autofocus_step(evt_tx);
+
         let SessionState::LiveView { lv, .. } = &mut self.session else {
             return;
         };
@@ -893,6 +1164,9 @@ impl WorkerRuntime {
             }
         }
 
+        // Continuous AF scene-change watchdog (~100 ms cadence).
+        self.maybe_run_continuous_af(dims, header, evt_tx);
+
         self.fps_window_frames = self.fps_window_frames.saturating_add(1);
         let elapsed = self.fps_window_start.elapsed();
         if elapsed >= Duration::from_millis(500) {
@@ -906,21 +1180,42 @@ impl WorkerRuntime {
             self.fps_window_frames = 0;
         }
 
-        Self::emit(
-            evt_tx,
-            WorkerEvent::Frame {
-                rgba: self.rgba_buf.clone(),
-                width: dims.width,
-                height: dims.height,
-                fps: self.current_fps,
-                header,
-            },
+        self.latest_frame.publish(
+            self.rgba_buf.clone(),
+            dims.width,
+            dims.height,
+            self.current_fps,
+            header,
         );
+
+        let frame_elapsed = self.last_frame_at.elapsed();
+        if frame_elapsed < LV_TARGET_INTERVAL {
+            thread::sleep(LV_TARGET_INTERVAL.saturating_sub(frame_elapsed));
+        }
+        self.last_frame_at = Instant::now();
     }
 }
 
-fn run_worker(cmd_rx: &Receiver<WorkerCmd>, evt_tx: &Sender<WorkerEvent>) {
-    let mut rt = WorkerRuntime::new();
+fn roi_from_header(dims: FrameDimensions, header: Option<LiveViewHeaderInfo>) -> FocusRoi {
+    let af_box = header.and_then(|h| {
+        if h.frame_width == 0 || h.frame_height == 0 || h.af_width == 0 || h.af_height == 0 {
+            return None;
+        }
+        let cx = u32::from(h.af_center_x).saturating_mul(dims.width) / u32::from(h.frame_width);
+        let cy = u32::from(h.af_center_y).saturating_mul(dims.height) / u32::from(h.frame_height);
+        let w = u32::from(h.af_width).saturating_mul(dims.width) / u32::from(h.frame_width);
+        let h_px = u32::from(h.af_height).saturating_mul(dims.height) / u32::from(h.frame_height);
+        Some((cx, cy, w, h_px))
+    });
+    FocusRoi::from_box_or_center(dims, af_box)
+}
+
+fn run_worker(
+    cmd_rx: &Receiver<WorkerCmd>,
+    evt_tx: &Sender<WorkerEvent>,
+    latest_frame: &LatestGuiFrame,
+) {
+    let mut rt = WorkerRuntime::new(latest_frame);
 
     loop {
         if rt.session.is_live_view() {
@@ -954,6 +1249,30 @@ fn run_worker(cmd_rx: &Receiver<WorkerCmd>, evt_tx: &Sender<WorkerEvent>) {
                 Err(_) => break,
             }
         }
+    }
+}
+
+/// Formats a concise display name such as `"Nikon D850"` from PTP manufacturer/model strings.
+#[must_use]
+pub fn format_model_display(manufacturer: &str, model: &str) -> String {
+    let mfg = manufacturer.trim();
+    let trimmed_model = model.trim();
+    if trimmed_model.is_empty() {
+        return "PTP Camera".to_owned();
+    }
+    let mfg_short = if mfg.to_ascii_lowercase().contains("nikon") {
+        "Nikon"
+    } else {
+        mfg
+    };
+    if mfg_short.is_empty()
+        || trimmed_model
+            .to_ascii_lowercase()
+            .contains(&mfg_short.to_ascii_lowercase())
+    {
+        trimmed_model.to_owned()
+    } else {
+        format!("{mfg_short} {trimmed_model}")
     }
 }
 
@@ -1072,6 +1391,7 @@ pub fn format_bytes(bytes: usize) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1090,16 +1410,17 @@ mod tests {
 
     const fn route_command(cmd: &WorkerCmd) -> CommandRoute {
         match cmd {
-            WorkerCmd::RefreshCameras => CommandRoute::Discovery,
+            WorkerCmd::Bootstrap | WorkerCmd::RefreshCameras => CommandRoute::Discovery,
             WorkerCmd::Connect(_) | WorkerCmd::Disconnect => CommandRoute::SessionLifecycle,
             WorkerCmd::StartLiveView(_) | WorkerCmd::StopLiveView | WorkerCmd::SetLiveViewSize(_) => {
                 CommandRoute::LiveViewStream
             }
             WorkerCmd::SetWebcamEnabled(_) => CommandRoute::Webcam,
             WorkerCmd::SetProperty { .. } => CommandRoute::DeviceProperty,
-            WorkerCmd::Autofocus | WorkerCmd::CancelAutofocus | WorkerCmd::DriveLens { .. } => {
-                CommandRoute::LensControl
-            }
+            WorkerCmd::Autofocus
+            | WorkerCmd::CancelAutofocus
+            | WorkerCmd::SetContinuousAf(_)
+            | WorkerCmd::DriveLens { .. } => CommandRoute::LensControl,
             WorkerCmd::CaptureRam | WorkerCmd::CaptureCard | WorkerCmd::SetMovieRecording(_) => {
                 CommandRoute::Capture
             }
@@ -1110,6 +1431,7 @@ mod tests {
 
     #[test]
     fn routes_all_worker_commands_to_expected_subsystems() {
+        assert_eq!(route_command(&WorkerCmd::Bootstrap), CommandRoute::Discovery);
         assert_eq!(
             route_command(&WorkerCmd::RefreshCameras),
             CommandRoute::Discovery
@@ -1125,6 +1447,10 @@ mod tests {
         assert_eq!(
             route_command(&WorkerCmd::SetWebcamEnabled(true)),
             CommandRoute::Webcam
+        );
+        assert_eq!(
+            route_command(&WorkerCmd::SetContinuousAf(true)),
+            CommandRoute::LensControl
         );
         assert_eq!(
             route_command(&WorkerCmd::SetProperty {
@@ -1149,7 +1475,19 @@ mod tests {
     }
 
     #[test]
-    fn sanitizes_filenames_and_formats_sizes() {
+    fn mailbox_keeps_only_latest_frame() {
+        let mailbox = LatestGuiFrame::default();
+        mailbox.publish(vec![1; 16], 2, 2, 29.0, None);
+        mailbox.publish(vec![2; 16], 2, 2, 30.0, None);
+        let got = mailbox.take().unwrap();
+        assert!(got.rgba.iter().all(|&b| b == 2));
+        assert!(mailbox.take().is_none());
+    }
+
+    #[test]
+    fn normalizes_model_display_and_formats_sizes() {
+        assert_eq!(format_model_display("Nikon Corporation", "D850"), "Nikon D850");
+        assert_eq!(format_model_display("Nikon", "NIKON D850"), "NIKON D850");
         assert_eq!(sanitize_filename("../../DSC_0001.JPG"), "DSC_0001.JPG");
         assert_eq!(sanitize_filename("  "), "capture.bin");
         assert_eq!(format_bytes(850), "850 B");

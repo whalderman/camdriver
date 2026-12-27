@@ -22,5 +22,8 @@ pub use device_info::DeviceInfo;
 pub use error::PtpError;
 pub use event::EventRecord;
 pub use nikon::{LensDriveDirection, LiveViewFrame, LiveViewHeaderInfo, LiveViewSize};
-pub use prop::{DataTypeCode, DevicePropDesc, PropAccess, PropForm, PropValue, format_prop_value};
-pub use storage::{ObjectInfo, StorageInfo, parse_u32_array};
+pub use prop::{
+    DataTypeCode, DevicePropDesc, PropAccess, PropForm, PropValue, format_prop_value,
+    parse_prop_value_for_desc,
+};
+pub use storage::{ObjectInfo, StorageInfo, parse_u16_array, parse_u32_array};

@@ -4,6 +4,12 @@ use crate::codes::ObjectFormatCode;
 use crate::cursor::Cursor;
 use crate::error::PtpError;
 
+/// Parses a PTP `AUINT16` dataset (such as `Nikon::GetVendorPropCodes` `0x90CA`).
+pub fn parse_u16_array(bytes: &[u8]) -> Result<Box<[u16]>, PtpError> {
+    let mut cursor = Cursor::new(bytes);
+    cursor.read_u16_array()
+}
+
 /// Parses a PTP `AUINT32` dataset (such as `GetStorageIDs` or `GetObjectHandles`).
 pub fn parse_u32_array(bytes: &[u8]) -> Result<Box<[u32]>, PtpError> {
     let mut cursor = Cursor::new(bytes);
@@ -164,6 +170,16 @@ mod tests {
         assert_eq!(info.image_pix_height, 5504);
         assert_eq!(info.filename, "DSC_0001.JPG");
         assert_eq!(info.keywords, "");
+    }
+
+    #[test]
+    fn parses_u16_array_dataset() {
+        let mut raw = Vec::new();
+        encode_u32(3, &mut raw);
+        encode_u16(0xD05D, &mut raw);
+        encode_u16(0xD061, &mut raw);
+        encode_u16(0xD1AC, &mut raw);
+        assert_eq!(parse_u16_array(&raw).unwrap().as_ref(), &[0xD05D, 0xD061, 0xD1AC]);
     }
 
     #[test]

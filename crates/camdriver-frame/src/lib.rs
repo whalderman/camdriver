@@ -2,6 +2,11 @@
 
 use core::fmt;
 
+pub mod focus;
+pub use focus::{
+    ContinuousAfController, FocusRoi, FrameFocusMetrics, measure_rgba_focus, measure_yuy2_focus,
+};
+
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
