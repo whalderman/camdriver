@@ -2,6 +2,9 @@
 
 Cross-platform user-space PTP (ISO 15740) camera driver, CLI, desktop GUI, and `PipeWire` virtual webcam.
 
+> [!NOTE]
+> This project is primarily AI-created. I needed a quick tool to use my Nikon camera on Linux; please feel free to submit pull requests or fork it for your own use.
+
 ## Architecture
 
 The workspace is split into 7 focused crates:
@@ -50,7 +53,7 @@ camdriver [--camera <serial|vid:pid|#index>] <command> [options]
 
 Accepted selectors:
 - `first` (default when omitted)
-- `vid:pid` (hex, e.g. `04b0:0441` or `0x04B0:0x0441`)
+- `vid:pid` (hex, e.g. `04b0:1234` or `0x04B0:0x1234`)
 - `serial:<id>` (e.g. `serial:1234567`)
 - `#index` or `index:<n>` or `<n>` (zero-based index from `camdriver list`, e.g. `#0`)
 
@@ -62,7 +65,7 @@ camdriver list
 
 # Inspect device info, capabilities, battery level, storage summary, and operations
 camdriver info
-camdriver --camera 04b0:0441 info
+camdriver --camera 04b0:1234 info
 
 # Poll USB interrupt events and Nikon GetEvent (0x90C7) until Ctrl-C or N seconds
 camdriver events
@@ -136,12 +139,12 @@ camdriver delete 0x10002
 
 ### Virtual Webcam (`webcam`)
 
-On Linux, `camdriver webcam` publishes a `PipeWire` `Video/Source` node (for example, `camdriver.nikon_d850` / `"Nikon D850 (camdriver)"`) so browsers, OBS Studio, and conferencing apps can select the camera without `v4l2loopback` kernel modules or root privileges.
+On Linux, `camdriver webcam` publishes a `PipeWire` `Video/Source` node (named after the connected camera, e.g. `camdriver.<model>`) so browsers, OBS Studio, and conferencing apps can select the camera without `v4l2loopback` kernel modules or root privileges.
 
-By default, Live View requests `XGA` (`LiveViewSize::Xga`, outputting `1024x680` JPEG on a Nikon D850) and starts with `YUY2`, negotiating `NV12`, `BGRx`, `RGB`, or `RGBA` dynamically with consumers. Press `Ctrl-C` for graceful teardown (`EndLiveView` + `CloseSession`).
+By default, Live View requests `XGA` (`LiveViewSize::Xga`, typically `1024x680` JPEG on Nikon bodies) and starts with `YUY2`, negotiating `NV12`, `BGRx`, `RGB`, or `RGBA` dynamically with consumers. Press `Ctrl-C` for graceful teardown (`EndLiveView` + `CloseSession`).
 
 ```bash
-# Default: XGA (1024x680 on D850) at 30 fps
+# Default: XGA (e.g. 1024x680) at 30 fps
 cargo run --release -p camdriver-cli -- webcam
 
 # Custom frame rate (1..=60 fps) and Live View size preset (xga | vga | qvga)
@@ -163,9 +166,10 @@ cargo run --release -p camdriver-cli -- install-desktop
 
 For zero-GUI webcam use in Chrome, Google Meet, and other `V4L2` apps, `camdriver daemon` holds a `v4l2loopback` device open (e.g. `/dev/video0`) and immediately publishes a dark standby slate so `exclusive_caps=1` advertises `VIDEO_CAPTURE` while keeping the Nikon USB handle closed and the mirror down.
 
-The daemon sleeps inside `poll(2)` at `0.0%` CPU until a capture consumer attaches (`V4L2_EVENT_PRI_CLIENT_USAGE`), opens the D850 Live View after a short debounce, and closes the camera again after a `3 s` grace period once the last consumer leaves. When `camdriver-gui` opens, it claims USB over the daemon's Unix domain socket (`$XDG_RUNTIME_DIR/camdriver-daemon.sock`), forwards frames to `/dev/video0` while active, and automatically returns standby duty to the daemon on disconnect or exit.
+The daemon sleeps inside `poll(2)` at `0.0%` CPU until a capture consumer attaches (`V4L2_EVENT_PRI_CLIENT_USAGE`), opens the camera's Live View after a short debounce, and closes the camera again after a `3 s` grace period once the last consumer leaves. When `camdriver-gui` opens, it claims USB over the daemon's Unix domain socket (`$XDG_RUNTIME_DIR/camdriver-daemon.sock`), forwards frames to `/dev/video0` while active, and automatically returns standby duty to the daemon on disconnect or exit.
 
-**Why `1280×720` `YUV420` (`YU12`)?** The Nikon D850's Live View XGA output is `1024×680` (`3:2`). Browsers such as Chrome and Google Meet expect standard `16:9` `YUV420` (`YU12`/`I420`) webcam streams without letterbox distortion, so `camdriver` center-crops `1024×680` to `1024×576` (`16:9`), bilinearly scales to `1280×720`, and converts to planar `I420` by default. Pass `--v4l2-size native` to output uncropped `1024×680` `I420` instead.
+> [!TIP]
+> **Why `1280×720` `YUV420` (`YU12`)?** Many Nikon cameras output `3:2` Live View frames (e.g. `1024×680`). Browsers such as Chrome and Google Meet expect standard `16:9` `YUV420` (`YU12`/`I420`) webcam streams without letterbox distortion, so `camdriver` center-crops to `16:9` (e.g. `1024×576`), bilinearly scales to `1280×720`, and converts to planar `I420` by default. Pass `--v4l2-size native` to output uncropped `I420` at the camera's native Live View resolution instead.
 
 ```bash
 # Install ~/.local/bin/camdriver (plus camdriver-gui if built beside it) and systemd user unit
@@ -177,3 +181,17 @@ camdriver daemon
 camdriver daemon --device /dev/video0 --v4l2-size 720p
 camdriver daemon --v4l2-size native --no-continuous-af
 ```
+
+## Acknowledgments
+
+`camdriver` stands on the shoulders of these open-source projects:
+
+- **[`nusb`](https://github.com/kevinmehall/nusb)** — Pure-Rust, cross-platform USB transport powering the PTP session runner.
+- **[`zune-jpeg` / `zune-core`](https://github.com/etemesi254/zune-image)** — Fast, SIMD-accelerated JPEG decoding for Live View frames.
+- **[`iced`](https://github.com/iced-rs/iced)** — Cross-platform GUI framework behind `camdriver-gui`.
+- **[PipeWire](https://pipewire.org/)** & **[`pipewire-rs`](https://gitlab.freedesktop.org/pipewire/pipewire-rs)** — Linux multimedia server and Rust bindings used for virtual webcam output.
+- **[`v4l2loopback`](https://github.com/v4l2loopback/v4l2loopback)** — Linux kernel module providing on-demand `/dev/video*` virtual webcam devices.
+- **[`ctrlc`](https://github.com/Detegr/rust-ctrlc)** — Cross-platform signal handling for clean camera teardown on exit.
+- **[`libc`](https://github.com/rust-lang/libc)** — Low-level Linux bindings for `poll(2)` and V4L2 `ioctl` interactions.
+- **[`libgphoto2`](https://github.com/gphoto/libgphoto2)** — Invaluable open-source reference for Nikon vendor-specific PTP extension codes.
+- **[Rust](https://www.rust-lang.org/)** — Language, compiler, and ecosystem making the whole workspace safe and fast.
